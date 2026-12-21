@@ -56,11 +56,9 @@ $xrv_limits = array(
 	'target' => XML_RPC_Validator_Limits::target_key( $xmlrpc_url ),
 	'global' => 'all',
 );
-foreach ( $xrv_limits as $bucket => $key ) {
-	$hit = XML_RPC_Validator_Limits::hit( $bucket, $key );
-	if ( is_wp_error( $hit ) ) {
-		$xrv_fail( $hit->get_error_message() );
-	}
+$admitted = XML_RPC_Validator_Limits::admit( $xrv_limits );
+if ( is_wp_error( $admitted ) ) {
+	$xrv_fail( $admitted->get_error_message() );
 }
 $slot = XML_RPC_Validator_Limits::acquire_slot();
 if ( is_wp_error( $slot ) ) {

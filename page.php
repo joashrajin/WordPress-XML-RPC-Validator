@@ -37,11 +37,9 @@ $xrv_auto_check = ( 'home' === $xrv_action && 'true' === xml_rpc_validator_get( 
 
 /** Rate-limit, then take a concurrency slot. Returns '' or an error message. */
 $xrv_gate = function ( $limits ) {
-	foreach ( $limits as $bucket => $key ) {
-		$hit = XML_RPC_Validator_Limits::hit( $bucket, $key );
-		if ( is_wp_error( $hit ) ) {
-			return $hit->get_error_message();
-		}
+	$admitted = XML_RPC_Validator_Limits::admit( $limits );
+	if ( is_wp_error( $admitted ) ) {
+		return $admitted->get_error_message();
 	}
 	$slot = XML_RPC_Validator_Limits::acquire_slot();
 	return is_wp_error( $slot ) ? $slot->get_error_message() : '';

@@ -53,11 +53,13 @@ host site or third parties, it:
   the `xml_rpc_validator_allow_proxy` filter
 - refuses to run when the request itself comes from a validator (stops request loops)
 - limits each check: 10 s per request, 45 s per step, 2 MB per response, and
-  refuses RSD documents that contain a DTD
+  refuses RSD documents and XML-RPC responses that contain a DTD (or, for RSD,
+  declare an encoding that could hide one, such as UTF-7, UTF-16 or ISO-2022)
 - rate limits per visitor (IPv4 address, or IPv6 /64), per target site and
   site-wide, and caps how many checks run at once
 - only accepts endpoints it discovered itself, and only the nine deep-test calls
-- only sends HTTP Basic credentials to the site you entered (or its subdomains),
+- only sends HTTP Basic credentials to the site you entered (its www./apex alias
+  or its subdomains; enter the main domain if the site spans several subdomains),
   never over a downgrade from HTTPS to HTTP, and never writes passwords to the log
 - tries HTTPS first when no scheme is typed, and falls back to plain HTTP only
   when HTTPS cannot connect and no HTTP Basic credentials are involved

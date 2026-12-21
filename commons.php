@@ -349,17 +349,23 @@ function xml_rpc_validator_same_site( $origin, $url ) {
 	if ( 'https' === $scheme_a && 'https' !== $scheme_b ) {
 		return false;
 	}
-	$base_a = preg_replace( '/^www\./', '', strtolower( rtrim( trim( $a['host'], '[]' ), '.' ) ) );
+	$host_a = strtolower( rtrim( trim( $a['host'], '[]' ), '.' ) );
 	$host_b = strtolower( rtrim( trim( $b['host'], '[]' ), '.' ) );
-	if ( preg_replace( '/^www\./', '', $host_b ) === $base_a ) {
+	if ( $host_a === $host_b ) {
 		return true;
 	}
-	// Only a subdomain of the entered site (never its parent), and only when the
-	// entered site has at least two labels, so "www.com" cannot match "*.com".
-	if ( false === strpos( $base_a, '.' ) || filter_var( $base_a, FILTER_VALIDATE_IP ) ) {
+	// "www.example.com" and "example.com" are one site. The apex of a www host
+	// is the party that controls it (for "www.github.io" that is github.io's
+	// operator), never an unrelated tenant, and "www.com" does not trust "com".
+	if ( 'www.' . $host_b === $host_a && false !== strpos( $host_b, '.' ) ) {
+		return true;
+	}
+	// Otherwise only subdomains of the host exactly as entered. "www." is not
+	// removed first: "www.github.io" must not trust "attacker.github.io".
+	if ( filter_var( $host_a, FILTER_VALIDATE_IP ) ) {
 		return false;
 	}
-	$suffix = '.' . $base_a;
+	$suffix = '.' . $host_a;
 	return strlen( $host_b ) > strlen( $suffix ) && substr( $host_b, -strlen( $suffix ) ) === $suffix;
 }
 
@@ -379,16 +385,36 @@ function xml_rpc_validator_idn_to_ascii( $host ) {
 }
 
 /**
- * True when an XML body can be parsed without a DTD sneaking past the
- * checks: refuses NUL bytes (UTF-16/32), byte-order marks for those encodings,
- * encoding declarations other than UTF-8/ASCII/Latin-1, and any DTD.
+ * True for character encodings in which every ASCII byte means that ASCII
+ * character and no state changes its meaning, so a byte search for
+ * "<!DOCTYPE" sees what the XML parser will see. Stateful (ISO-2022-*, HZ,
+ * UTF-7), 16/32-bit and EBCDIC encodings are refused.
  */
-function xml_rpc_validator_xml_is_plain( $body ) {
+function xml_rpc_validator_encoding_is_ascii_compatible( $name ) {
+	$name = strtolower( trim( (string) $name ) );
+	return (bool) preg_match(
+		'/^(utf-?8|(us-)?ascii|iso[-_]?8859-(1[0-6]?|[2-9])|latin-?([1-9]|10)|(windows|cp)-?125[0-8]|windows-874|tis-?620|koi8-[ru]|shift[-_]jis|sjis|cp932|windows-31j|euc-(jp|kr|cn)|gb2312|gbk|gb18030|big5)$/',
+		$name
+	);
+}
+
+/**
+ * True when an XML body can be parsed without a DTD sneaking past the checks.
+ * Refuses: anything before the first "<" (other than one UTF-8 byte-order
+ * mark), control characters XML does not allow (this includes NUL, so UTF-16
+ * and UTF-32, and the escape and shift bytes of stateful encodings), and any
+ * DTD. With $check_encoding, also refuses a declared encoding that is not
+ * ASCII-compatible (see above).
+ */
+function xml_rpc_validator_xml_is_plain( $body, $check_encoding = true ) {
 	$body = (string) $body;
-	if ( false !== strpos( $body, "\0" ) || preg_match( '/^(\xFE\xFF|\xFF\xFE)/', $body ) ) {
+	if ( 0 === strpos( $body, "\xEF\xBB\xBF" ) ) {
+		$body = (string) substr( $body, 3 );
+	}
+	if ( '' === $body || '<' !== $body[0] || preg_match( '/[\x00-\x08\x0B\x0C\x0E-\x1F]/', $body ) ) {
 		return false;
 	}
-	if ( preg_match( '/^\s*<\?xml[^>]*\bencoding\s*=\s*["\']([^"\']*)["\']/i', $body, $m ) && ! in_array( strtolower( $m[1] ), array( 'utf-8', 'utf8', 'us-ascii', 'ascii', 'iso-8859-1', 'latin1' ), true ) ) {
+	if ( $check_encoding && preg_match( '/^<\?xml[^>]*\bencoding\s*=\s*["\']([^"\']*)["\']/i', $body, $m ) && ! xml_rpc_validator_encoding_is_ascii_compatible( $m[1] ) ) {
 		return false;
 	}
 	return ! preg_match( '/<!\s*(DOCTYPE|ENTITY)/i', $body );
@@ -691,7 +717,20 @@ final class XML_RPC_Validator_Limits {
 
 	/** Rate-limit identity for a target site: its host, lower-case, without "www." or a trailing dot. */
 	public static function target_key( $url ) {
-		$host = strtolower( rtrim( trim( (string) wp_parse_url( (string) $url, PHP_URL_HOST ), '[]' ), '.' ) );
+		$host = strtolower( trim( (string) wp_parse_url( (string) $url, PHP_URL_HOST ), '[]' ) );
+		// Spell the host the way it is connected to: punycode for international
+		// names ("ｅｘａｍｐｌｅ。com" is example.com), one form per IP address.
+		if ( preg_match( '/[^\x21-\x7e]/', $host ) ) {
+			$ascii = xml_rpc_validator_idn_to_ascii( $host );
+			if ( false !== $ascii ) {
+				$host = $ascii;
+			}
+		}
+		$host = rtrim( $host, '.' );
+		$bin  = filter_var( $host, FILTER_VALIDATE_IP ) ? inet_pton( $host ) : false;
+		if ( false !== $bin ) {
+			$host = ( 16 === strlen( $bin ) && 0 === strpos( bin2hex( $bin ), '00000000000000000000ffff' ) ) ? inet_ntop( substr( $bin, 12 ) ) : inet_ntop( $bin );
+		}
 		return preg_replace( '/^www\./', '', $host );
 	}
 
@@ -718,45 +757,98 @@ final class XML_RPC_Validator_Limits {
 	 *
 	 * @return true|WP_Error
 	 */
-	public static function hit( $bucket, $key ) {
-		global $wpdb;
+	/** Limit, window and the current window's counter name for a bucket and key (null when the limit is off). */
+	private static function counter( $bucket, $key ) {
 		$s      = self::settings();
-		$max    = (int) $s[ $bucket . '_max' ];
-		$window = max( 1, (int) $s[ $bucket . '_window' ] );
+		$max    = isset( $s[ $bucket . '_max' ] ) ? (int) $s[ $bucket . '_max' ] : 0;
+		$window = max( 1, isset( $s[ $bucket . '_window' ] ) ? (int) $s[ $bucket . '_window' ] : 600 );
 		if ( $max <= 0 ) {
-			return true;
+			return null;
 		}
 		$hash = md5( $bucket . '|' . strtolower( (string) $key ) );
-		$now  = time();
 		// Fixed windows; each key gets its own offset so boundaries are spread out.
 		$offset = hexdec( substr( $hash, 0, 6 ) ) % $window;
-		$end    = ( (int) floor( ( $now + $offset ) / $window ) + 1 ) * $window - $offset;
+		$end    = ( (int) floor( ( time() + $offset ) / $window ) + 1 ) * $window - $offset;
 		// Window end first, fixed width: expired counters form one range of the
 		// option_name index and can be deleted in a single statement.
-		$name = 'xrv_rl_' . sprintf( '%010d', $end ) . '_' . substr( $hash, 0, 24 );
+		return array(
+			'max'  => $max,
+			'name' => 'xrv_rl_' . sprintf( '%010d', $end ) . '_' . substr( $hash, 0, 24 ),
+		);
+	}
 
+	private static function limited( $bucket ) {
+		$messages = array(
+			'check'  => __( 'Too many checks from your network. Please wait a few minutes and try again.' ),
+			'login'  => __( 'Too many sign-in tests from your network. Please wait a few minutes and try again.' ),
+			'target' => __( 'This site has been tested too many times recently. Please try again later.' ),
+			'global' => __( 'The validator is very busy right now. Please try again in a few minutes.' ),
+		);
+		return new WP_Error( 'rate_limited', isset( $messages[ $bucket ] ) ? $messages[ $bucket ] : $messages['check'] );
+	}
+
+	/** True when this bucket's counter is used up for the current window (read only). */
+	public static function exhausted( $bucket, $key ) {
+		global $wpdb;
+		$c = self::counter( $bucket, $key );
+		if ( null === $c ) {
+			return false;
+		}
+		$value = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $c['name'] ) );
+		return null !== $value && (int) $value >= $c['max'];
+	}
+
+	/**
+	 * Count one request against each bucket. First a read-only check of every
+	 * bucket: a request that would be refused creates no counter rows (so a used
+	 * up site-wide or per-target allowance cannot be used to fill the options
+	 * table with one row per visitor). Then the per-visitor and per-target
+	 * counters, and the site-wide one last, so requests turned away by their own
+	 * limit do not use up everyone's allowance.
+	 *
+	 * @param array $limits bucket => key.
+	 * @return true|WP_Error
+	 */
+	public static function admit( $limits ) {
+		$global = null;
+		if ( isset( $limits['global'] ) ) {
+			$global = $limits['global'];
+			unset( $limits['global'] );
+		}
+		$all = null === $global ? $limits : array( 'global' => $global ) + $limits;
+		foreach ( $all as $bucket => $key ) {
+			if ( self::exhausted( $bucket, $key ) ) {
+				return self::limited( $bucket );
+			}
+		}
+		foreach ( $limits as $bucket => $key ) {
+			$hit = self::hit( $bucket, $key );
+			if ( is_wp_error( $hit ) ) {
+				return $hit;
+			}
+		}
+		return null === $global ? true : self::hit( 'global', $global );
+	}
+
+	public static function hit( $bucket, $key ) {
+		global $wpdb;
+		$c = self::counter( $bucket, $key );
+		if ( null === $c ) {
+			return true;
+		}
 		// Two single statements, each atomic in the database: create the counter,
 		// then add one only while it is below the limit. Concurrent requests cannot
 		// both take the last unit, and no increment is lost.
-		$wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, '0', 'no')", $name ) );
-		$updated = $wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->options} SET option_value = option_value + 1 WHERE option_name = %s AND option_value + 0 < %d", $name, $max ) );
+		$wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, '0', 'no')", $c['name'] ) );
+		$updated = $wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->options} SET option_value = option_value + 1 WHERE option_name = %s AND option_value + 0 < %d", $c['name'], $c['max'] ) );
 
 		if ( 1 === wp_rand( 1, 50 ) && function_exists( 'xml_rpc_validator_delete_expired_counters' ) ) {
-			xml_rpc_validator_delete_expired_counters( $now );
+			xml_rpc_validator_delete_expired_counters();
 		}
 		if ( false === $updated ) {
 			return new WP_Error( 'busy', __( 'The validator is busy right now. Please try again in a minute.' ) );
 		}
-		if ( 1 !== (int) $updated ) {
-			$messages = array(
-				'check'  => __( 'Too many checks from your network. Please wait a few minutes and try again.' ),
-				'login'  => __( 'Too many sign-in tests from your network. Please wait a few minutes and try again.' ),
-				'target' => __( 'This site has been tested too many times recently. Please try again later.' ),
-				'global' => __( 'The validator is very busy right now. Please try again in a few minutes.' ),
-			);
-			return new WP_Error( 'rate_limited', isset( $messages[ $bucket ] ) ? $messages[ $bucket ] : $messages['check'] );
-		}
-		return true;
+		return 1 === (int) $updated ? true : self::limited( $bucket );
 	}
 
 	/**
@@ -1168,7 +1260,7 @@ class Blog_Validator {
 		$origin = '' !== $this->site_URL ? $this->site_URL : $this->xmlrpc_endpoint_URL;
 		if ( ! xml_rpc_validator_same_site( $origin, $url ) ) {
 			$host = wp_parse_url( (string) $url, PHP_URL_HOST );
-			xml_rpc_validator_logIO( 'O', 'Not sending your HTTP Basic credentials to ' . $host . ' because it is not the site you entered (or the connection would not be encrypted).' );
+			xml_rpc_validator_logIO( 'O', 'Not sending your HTTP Basic credentials to ' . $host . ' because it is not the site you entered or one of its subdomains (or the connection would not be encrypted). If the site uses other subdomains, enter its main domain (for example example.com instead of www.example.com).' );
 			return null;
 		}
 		return 'Basic ' . base64_encode( $this->HTTP_auth_user_login . ':' . $this->HTTP_auth_user_pass );
@@ -1373,7 +1465,7 @@ class Blog_Validator {
 		// before parsing: entity references in attributes are expanded outside
 		// PHP's memory limit, and UTF-16 would hide a DTD from a byte search.
 		if ( ! xml_rpc_validator_xml_is_plain( $body ) ) {
-			xml_rpc_validator_logIO( 'O', 'The RSD document contains a document type declaration (DTD), which a WordPress RSD document never has. Refusing to parse it.' );
+			xml_rpc_validator_logIO( 'O', 'The RSD document contains a document type declaration (DTD), control characters or an unsupported character encoding, which a WordPress RSD document never has. Refusing to parse it.' );
 			$error_obj = $xml_rpc_validator_errors['MALFORMED_RSD'];
 			return new WP_Error( $error_obj['code'], __( 'The RSD document contains a document type declaration (DTD), which is not allowed.' ) );
 		}
@@ -1682,6 +1774,13 @@ class wp_xmlrpc_client {
 		}
 
 		$malformed = $xml_rpc_validator_errors['XMLRPC_RESPONSE_MALFORMED_2'];
+		// Same rule as for RSD documents: no DTD. (The declared encoding is not
+		// checked here: WordPress's parser ignores it, and the bytes were already
+		// checked as UTF-8 above, so sites with another blog_charset still pass.)
+		if ( ! xml_rpc_validator_xml_is_plain( $contents, false ) ) {
+			$this->error = new WP_Error( $malformed['code'], $malformed['message'], 'The response contains a document type declaration (<!DOCTYPE or <!ENTITY>), which a WordPress XML-RPC response never has.' );
+			return $this->error;
+		}
 		try {
 			$this->message = new IXR_Message( $contents );
 			$parsed        = $this->message->parse();
