@@ -52,7 +52,31 @@ add_filter( 'page_template', 'xml_rpc_validator_page_template' );
 register_activation_hook( __FILE__, 'xml_rpc_validator_activation' );
 register_deactivation_hook( __FILE__, 'xml_rpc_validator_deactivation' );
 
+/**
+ * Delete rate-limit counters whose window has ended. Counter names are
+ * xrv_rl_<10-digit window end>_<hash>, so expired ones are one index range.
+ */
+function xml_rpc_validator_delete_expired_counters( $now = null ) {
+	global $wpdb;
+	$now = null === $now ? time() : (int) $now;
+	return (int) $wpdb->query(
+		$wpdb->prepare(
+			"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND option_name < %s",
+			$wpdb->esc_like( 'xrv_rl_' ) . '%',
+			'xrv_rl_' . sprintf( '%010d', $now + 1 )
+		)
+	);
+}
+// Daily clean-up even when nobody uses the validator (core runs this event once a day).
+add_action( 'delete_expired_transients', 'xml_rpc_validator_delete_expired_counters', 10, 0 );
+
 function xml_rpc_validator_deactivation() {
+	global $wpdb;
+	// Rate-limit counters and concurrency slots are only useful while active.
+	foreach ( array( 'xrv_rl_', 'xrv_slot_' ) as $prefix ) {
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", $wpdb->esc_like( $prefix ) . '%' ) );
+	}
+
 	$page_id = xml_rpc_validator_page_id();
 	$post    = $page_id ? get_post( $page_id ) : null;
 	if ( $post && 'page' === $post->post_type ) {

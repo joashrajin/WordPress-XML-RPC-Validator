@@ -211,7 +211,7 @@ function xml_rpc_validator_resolve_url( $url ) {
 	}
 	$host = strtolower( $raw_host );
 	if ( preg_match( '/[^\x21-\x7e]/', $host ) ) {
-		$ascii = function_exists( 'idn_to_ascii' ) && defined( 'INTL_IDNA_VARIANT_UTS46' ) ? idn_to_ascii( $host, IDNA_DEFAULT, INTL_IDNA_VARIANT_UTS46 ) : false;
+		$ascii = xml_rpc_validator_idn_to_ascii( $host );
 		if ( ! is_string( $ascii ) || '' === $ascii ) {
 			return new WP_Error( 'unsafe_url', __( 'Please enter an international domain name in its xn-- (punycode) form.' ) );
 		}
@@ -364,6 +364,21 @@ function xml_rpc_validator_same_site( $origin, $url ) {
 }
 
 /**
+ * Convert an international host name to punycode the way browsers and
+ * registries do (UTS #46 non-transitional: "faß.de" stays xn--fa-hia.de and is
+ * not turned into the different domain "fass.de"). False when that is not
+ * possible here (no intl extension) or the name is invalid.
+ */
+function xml_rpc_validator_idn_to_ascii( $host ) {
+	if ( ! function_exists( 'idn_to_ascii' ) || ! defined( 'INTL_IDNA_VARIANT_UTS46' ) || ! defined( 'IDNA_NONTRANSITIONAL_TO_ASCII' ) ) {
+		return false;
+	}
+	$flags = IDNA_NONTRANSITIONAL_TO_ASCII | IDNA_USE_STD3_RULES | IDNA_CHECK_BIDI | IDNA_CHECK_CONTEXTJ;
+	$ascii = idn_to_ascii( (string) $host, $flags, INTL_IDNA_VARIANT_UTS46 );
+	return is_string( $ascii ) && '' !== $ascii ? strtolower( $ascii ) : false;
+}
+
+/**
  * True when an XML body can be parsed without a DTD sneaking past the
  * checks: refuses NUL bytes (UTF-16/32), byte-order marks for those encodings,
  * encoding declarations other than UTF-8/ASCII/Latin-1, and any DTD.
@@ -414,6 +429,7 @@ final class XML_RPC_Validator_HTTP {
 	private static $pin        = null;
 	private static $allow_host = null;
 	private static $curl_used  = false;
+	private static $direct     = true;
 	private static $handle     = null;
 	private static $deadline   = 0.0;
 	private static $enforced   = array();
@@ -449,7 +465,7 @@ final class XML_RPC_Validator_HTTP {
 			return $too_long;
 		}
 		// Without curl the connection cannot be pinned to the checked address.
-		if ( ! function_exists( 'curl_init' ) || ! function_exists( 'curl_exec' ) || ! defined( 'CURLOPT_RESOLVE' ) ) {
+		if ( ! function_exists( 'curl_init' ) || ! function_exists( 'curl_exec' ) || ! function_exists( 'curl_version' ) || ! defined( 'CURLOPT_RESOLVE' ) || ! self::curl_transport_class() ) {
 			return new WP_Error( 'transport_unavailable', __( 'This server cannot run the validator safely: the PHP curl extension is required.' ) );
 		}
 
@@ -458,6 +474,13 @@ final class XML_RPC_Validator_HTTP {
 			return $target;
 		}
 		$url = $target['url'];
+
+		// Requests would quietly switch to another transport (no pinning) when curl
+		// cannot do TLS; the transport is forced to curl below, so refuse up front.
+		$curl_info = curl_version();
+		if ( 'https' === $target['scheme'] && ! ( is_array( $curl_info ) && defined( 'CURL_VERSION_SSL' ) && ( $curl_info['features'] & CURL_VERSION_SSL ) ) ) {
+			return new WP_Error( 'tls_unavailable', __( 'This server cannot check HTTPS sites: its PHP curl extension has no TLS support.' ) );
+		}
 
 		// Through a proxy the proxy resolves the name, so the check would not hold.
 		$use_proxy = false;
@@ -490,12 +513,14 @@ final class XML_RPC_Validator_HTTP {
 		$args = array_merge( $args, self::$enforced );
 
 		$host_plain       = rtrim( $target['host'], '.' );
+		self::$direct     = ! $use_proxy;
 		self::$pin        = ( $use_proxy || filter_var( $host_plain, FILTER_VALIDATE_IP ) ) ? null : $target;
 		self::$allow_host = in_array( $host_plain, xml_rpc_validator_allowed_internal_hosts(), true ) ? $host_plain : null;
 		self::$curl_used  = false;
 		self::$handle     = null;
 
 		add_filter( 'http_request_args', array( __CLASS__, 'enforce_args' ), PHP_INT_MAX, 1 );
+		add_action( 'requests-requests.before_request', array( __CLASS__, 'on_before_request' ), PHP_INT_MAX, 5 );
 		add_action( 'http_api_curl', array( __CLASS__, 'on_curl' ), PHP_INT_MAX, 1 );
 		add_action( 'requests-curl.after_send', array( __CLASS__, 'on_after_send' ), 10, 0 );
 		add_action( 'requests-requests.before_parse', array( __CLASS__, 'on_before_parse' ), 10, 1 );
@@ -507,11 +532,13 @@ final class XML_RPC_Validator_HTTP {
 			$response = new WP_Error( 'http_request_failed', $e->getMessage() );
 		} finally {
 			remove_filter( 'http_request_args', array( __CLASS__, 'enforce_args' ), PHP_INT_MAX );
+			remove_action( 'requests-requests.before_request', array( __CLASS__, 'on_before_request' ), PHP_INT_MAX );
 			remove_action( 'http_api_curl', array( __CLASS__, 'on_curl' ), PHP_INT_MAX );
 			remove_action( 'requests-curl.after_send', array( __CLASS__, 'on_after_send' ), 10 );
 			remove_action( 'requests-requests.before_parse', array( __CLASS__, 'on_before_parse' ), 10 );
 			remove_filter( 'http_request_host_is_external', array( __CLASS__, 'on_host_is_external' ), 10 );
 			self::$pin        = null;
+			self::$direct     = true;
 			self::$allow_host = null;
 			self::$handle     = null;
 		}
@@ -520,6 +547,32 @@ final class XML_RPC_Validator_HTTP {
 			return new WP_Error( 'transport_unavailable', __( 'This server cannot run the validator safely: the request did not go through curl.' ) );
 		}
 		return $response;
+	}
+
+	/** The Requests curl transport class for this WordPress version, or '' if none. */
+	private static function curl_transport_class() {
+		foreach ( array( 'WpOrg\\Requests\\Transport\\Curl', 'Requests_Transport_cURL' ) as $class ) {
+			if ( class_exists( $class ) ) {
+				return $class;
+			}
+		}
+		return '';
+	}
+
+	/**
+	 * Use the curl transport, whatever Requests would pick: other transports
+	 * resolve the host themselves, so the connection could not be pinned.
+	 */
+	public static function on_before_request( $url, $headers, $data, $type, &$options ) {
+		if ( ! is_array( $options ) ) {
+			return;
+		}
+		// Match the running library: another plugin may load the other Requests major version.
+		$v2    = isset( $options['hooks'] ) && $options['hooks'] instanceof \WpOrg\Requests\HookManager;
+		$class = $v2 ? 'WpOrg\\Requests\\Transport\\Curl' : 'Requests_Transport_cURL';
+		if ( class_exists( $class ) ) {
+			$options['transport'] = $class;
+		}
 	}
 
 	/** Re-apply the safety arguments after every other http_request_args filter. */
@@ -539,8 +592,10 @@ final class XML_RPC_Validator_HTTP {
 		if ( defined( 'CURLOPT_PROTOCOLS' ) && defined( 'CURLPROTO_HTTP' ) && defined( 'CURLPROTO_HTTPS' ) ) {
 			curl_setopt( $handle, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS );
 		}
+		if ( self::$direct ) {
+			curl_setopt( $handle, CURLOPT_PROXY, '' ); // ignore http_proxy, ALL_PROXY & co. from the environment
+		}
 		if ( self::$pin ) {
-			curl_setopt( $handle, CURLOPT_PROXY, '' ); // ignore http_proxy & co. from the environment
 			$ip = self::$pin['ip'];
 			if ( false !== strpos( $ip, ':' ) ) {
 				$ip = '[' . $ip . ']';
@@ -664,22 +719,35 @@ final class XML_RPC_Validator_Limits {
 	 * @return true|WP_Error
 	 */
 	public static function hit( $bucket, $key ) {
+		global $wpdb;
 		$s      = self::settings();
 		$max    = (int) $s[ $bucket . '_max' ];
 		$window = max( 1, (int) $s[ $bucket . '_window' ] );
 		if ( $max <= 0 ) {
 			return true;
 		}
-		$name  = 'xrv_rl_' . md5( $bucket . '|' . strtolower( (string) $key ) );
-		$now   = time();
-		$state = get_transient( $name );
-		if ( ! is_array( $state ) || ! isset( $state['start'], $state['count'] ) || $now - (int) $state['start'] >= $window ) {
-			$state = array(
-				'start' => $now,
-				'count' => 0,
-			);
+		$hash = md5( $bucket . '|' . strtolower( (string) $key ) );
+		$now  = time();
+		// Fixed windows; each key gets its own offset so boundaries are spread out.
+		$offset = hexdec( substr( $hash, 0, 6 ) ) % $window;
+		$end    = ( (int) floor( ( $now + $offset ) / $window ) + 1 ) * $window - $offset;
+		// Window end first, fixed width: expired counters form one range of the
+		// option_name index and can be deleted in a single statement.
+		$name = 'xrv_rl_' . sprintf( '%010d', $end ) . '_' . substr( $hash, 0, 24 );
+
+		// Two single statements, each atomic in the database: create the counter,
+		// then add one only while it is below the limit. Concurrent requests cannot
+		// both take the last unit, and no increment is lost.
+		$wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, '0', 'no')", $name ) );
+		$updated = $wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->options} SET option_value = option_value + 1 WHERE option_name = %s AND option_value + 0 < %d", $name, $max ) );
+
+		if ( 1 === wp_rand( 1, 50 ) && function_exists( 'xml_rpc_validator_delete_expired_counters' ) ) {
+			xml_rpc_validator_delete_expired_counters( $now );
 		}
-		if ( (int) $state['count'] >= $max ) {
+		if ( false === $updated ) {
+			return new WP_Error( 'busy', __( 'The validator is busy right now. Please try again in a minute.' ) );
+		}
+		if ( 1 !== (int) $updated ) {
 			$messages = array(
 				'check'  => __( 'Too many checks from your network. Please wait a few minutes and try again.' ),
 				'login'  => __( 'Too many sign-in tests from your network. Please wait a few minutes and try again.' ),
@@ -688,8 +756,6 @@ final class XML_RPC_Validator_Limits {
 			);
 			return new WP_Error( 'rate_limited', isset( $messages[ $bucket ] ) ? $messages[ $bucket ] : $messages['check'] );
 		}
-		$state['count'] = (int) $state['count'] + 1;
-		set_transient( $name, $state, $window );
 		return true;
 	}
 
@@ -991,13 +1057,19 @@ class xml_rpc_validator_utils {
 			// Messages can come from remote servers or from WordPress core (which may
 			// embed a remote URL), so they are shown as text. Only the plugin's own
 			// update notice carries a link.
-			$is_template = ( (string) $code === (string) $this->xml_rpc_validator_errors['NEW_WP_VERSION_AVAILABLE']['code'] );
+			// Marked by the code that builds it, not by its error code: a remote server
+			// can send any faultCode, including the plugin's own.
+			$template_data = $wp_error->get_error_data( $code );
+			$is_template   = is_array( $template_data ) && ! empty( $template_data['xrv_local_markup'] );
 			foreach ( $wp_error->get_error_messages( $code ) as $error_msg ) {
 				$errors_html .= ( $is_template ? wp_kses( (string) $error_msg, $allowed_msg_html ) : xml_rpc_validator_esc( $error_msg ) ) . '<br/>';
 			}
 			$errors_html .= '</td>';
 
 			$error_data = $wp_error->get_error_data( $code );
+			if ( is_array( $error_data ) ) {
+				unset( $error_data['xrv_local_markup'] ); // rendering flag, not information
+			}
 			if ( is_array( $error_data ) ) {
 				$error_data = implode( ', ', array_map( 'strval', array_filter( $error_data, 'is_scalar' ) ) );
 			}
@@ -1466,7 +1538,7 @@ class Blog_Validator {
 
 		if ( version_compare( $remote_wp_version, $latest_wp_version, '<' ) ) {
 			$new_version = $xml_rpc_validator_errors['NEW_WP_VERSION_AVAILABLE'];
-			return new WP_Error( $new_version['code'], sprintf( $new_version['message'], xml_rpc_validator_esc( $latest_wp_version ) ) );
+			return new WP_Error( $new_version['code'], sprintf( $new_version['message'], xml_rpc_validator_esc( $latest_wp_version ) ), array( 'xrv_local_markup' => true ) );
 		}
 		return true;
 	}

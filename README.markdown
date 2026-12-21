@@ -47,7 +47,8 @@ host site or third parties, it:
   that curl would rewrite before connecting (percent-escapes, hex/decimal IP
   forms) are refused, international names are converted to punycode first, and
   only ports 80, 443 and 8080 are allowed (WordPress's `http_allowed_safe_ports`)
-- needs the PHP curl extension, and refuses to run when WordPress sends requests
+- needs the PHP curl extension (built with TLS support to check HTTPS sites;
+  requests always go through curl), and refuses to run when WordPress sends requests
   through a proxy (the proxy would resolve names itself), unless you opt in with
   the `xml_rpc_validator_allow_proxy` filter
 - refuses to run when the request itself comes from a validator (stops request loops)
@@ -72,6 +73,8 @@ Nothing from the plugin runs on the rest of the site: it only loads on its own p
 - `xml_rpc_validator_rate_limits`: change the limits (`check_max`, `check_window`,
   `login_max`, `login_window`, `target_max`, `target_window`, `global_max`,
   `global_window`, `concurrency`). A `*_max` or `concurrency` of 0 disables that limit.
+  Windows are fixed: each counter starts again when its window ends. Counters are
+  rows named `xrv_rl_*` in the options table, removed daily and on deactivation.
 - `xml_rpc_validator_allow_proxy`: return true to allow checks through the
   WordPress outbound proxy (the address checks then rely on the proxy).
 - `xml_rpc_validator_allowed_internal_hosts`: host names that may resolve to

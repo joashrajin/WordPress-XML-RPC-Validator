@@ -136,8 +136,20 @@ elseif ( 'check_step1' === $xrv_action ) :
 				$scheme_added       = true;
 			}
 			$base_url = preg_replace( '|^(?:https?://)?([^/?#]+).*$|i', '$1', $unescaped_site_url );
+			// International domain names: convert the host to punycode (xn--...) so the
+			// rest of the check works on the name that is actually looked up.
+			if ( is_string( $base_url ) && preg_match( '/[^\x00-\x7f]/', $base_url ) && preg_match( '/^([^:]+)(:\d{1,5})?$/', $base_url, $host_parts ) ) {
+				$ascii_host = xml_rpc_validator_idn_to_ascii( $host_parts[1] );
+				if ( false !== $ascii_host ) {
+					$ascii_base         = $ascii_host . ( isset( $host_parts[2] ) ? $host_parts[2] : '' );
+					$unescaped_site_url = preg_replace( '#^(https?://)' . preg_quote( $base_url, '#' ) . '#i', '${1}' . $ascii_base, $unescaped_site_url, 1 );
+					$base_url           = $ascii_base;
+				}
+			}
 			if ( ! is_string( $base_url ) || ! preg_match( '/^[-.a-z0-9]+(:\d{1,5})?$/i', $base_url ) ) {
-				$error = __( 'Please enter a valid blog URL, for example https://example.com' );
+				$error = preg_match( '/[^\x00-\x7f]/', (string) $base_url )
+					? __( 'Please enter this international domain name in its xn-- (punycode) form.' )
+					: __( 'Please enter a valid blog URL, for example https://example.com' );
 			}
 		}
 	}
@@ -182,7 +194,7 @@ elseif ( 'check_step1' === $xrv_action ) :
 		// visitors to plain HTTP): try plain HTTP once, as the validator did before
 		// it preferred HTTPS. Never with HTTP Basic credentials, which would then
 		// travel unencrypted without the user having chosen http://.
-		$https_failed = $scheme_added && is_wp_error( $xmlrpcEndpointURL ) && in_array( $xmlrpcEndpointURL->get_error_code(), array( 'http_request_failed', 'insecure_redirect' ), true );
+		$https_failed = $scheme_added && is_wp_error( $xmlrpcEndpointURL ) && in_array( $xmlrpcEndpointURL->get_error_code(), array( 'http_request_failed', 'insecure_redirect', 'tls_unavailable' ), true );
 		$http_hint    = '';
 		if ( $https_failed && $enable_401_auth ) {
 			$http_hint = 'The site could not be reached over HTTPS. If it only supports plain HTTP, enter its address starting with http:// (your HTTP Basic password will then be sent unencrypted).';

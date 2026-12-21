@@ -1,2 +1,2 @@
-- Pin connections when WordPress uses a proxy (WP_PROXY_HOST) or a non-curl transport
+- Pin connections when WordPress uses a proxy (WP_PROXY_HOST)
 - Store deep-test credentials server-side instead of in hidden form fields
