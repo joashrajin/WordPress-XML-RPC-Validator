@@ -1,2 +1,2 @@
-- We should a find a way to prevent the download of fake (maybe big) content from the net
-- Query/IP 1 hour limit?
+- Pin connections when WordPress uses a proxy (WP_PROXY_HOST) or a non-curl transport
+- Store deep-test credentials server-side instead of in hidden form fields

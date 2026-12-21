@@ -65,7 +65,7 @@
 
 html { -webkit-text-size-adjust: 100%; }
 
-body {
+body.xml-rpc-validator-page {
 	margin: 0;
 	padding: 0 0 3rem;
 	font-family: var(--sans);
@@ -76,8 +76,8 @@ body {
 	-webkit-font-smoothing: antialiased;
 }
 
-a { color: var(--accent); text-decoration: none; }
-a:hover { color: var(--accent-hover); text-decoration: underline; }
+.xml-rpc-validator-page a { color: var(--accent); text-decoration: none; }
+.xml-rpc-validator-page a:hover { color: var(--accent-hover); text-decoration: underline; }
 
 img { max-width: 100%; height: auto; border: 0; }
 
@@ -132,6 +132,7 @@ footer {
 
 /* ---------- Card (main panel) ---------- */
 #xmlrpc_validator_main {
+	color: var(--text);
 	background: var(--surface);
 	border: 1px solid var(--border);
 	border-radius: var(--radius);
@@ -142,7 +143,7 @@ footer {
 #xmlrpc_validator_main p { margin: 0 0 0.9rem; }
 
 /* ---------- Headings / result banners ---------- */
-h2, h3, h4 {
+.xml-rpc-validator-page h2, .xml-rpc-validator-page h3, .xml-rpc-validator-page h4 {
 	color: var(--heading);
 	line-height: 1.3;
 	margin: 0 0 0.6rem;
@@ -151,7 +152,7 @@ h2, h3, h4 {
 /* ---------- Forms ---------- */
 form { margin: 0; }
 
-label {
+.xml-rpc-validator-page label {
 	display: inline-block;
 	font-size: 0.9rem;
 	font-weight: 600;
@@ -252,17 +253,16 @@ input[type="submit"]:active,
 p.submit_button input:active { transform: translateY(1px); }
 
 /* ---------- Result banner paragraphs (first-check pass/fail) ---------- */
-p.tick, p.cross {
-	display: flex;
-	align-items: flex-start;
-	gap: 0.6rem;
-	padding: 0.9rem 1rem;
+.xrv-banner {
+	position: relative;
+	display: block;
+	padding: 0.9rem 1rem 0.9rem 2.7rem;
 	border-radius: var(--radius-sm);
+	color: var(--text);
 }
-p.tick  { background: var(--ok-bg);  border: 1px solid var(--ok);  color: var(--text); }
-p.cross { background: var(--err-bg); border: 1px solid var(--err); color: var(--text); }
-/* keep the status badge aligned with the first line of multi-line banners */
-p.tick::before, p.cross::before { margin-top: 0.15rem; }
+.xrv-banner.tick  { background: var(--ok-bg);  border: 1px solid var(--ok); }
+.xrv-banner.cross { background: var(--err-bg); border: 1px solid var(--err); }
+.xrv-banner.tick::before, .xrv-banner.cross::before { position: absolute; left: 0.9rem; top: 0.95rem; }
 
 /* ---------- Status markers (deep-test rows) ---------- */
 #xmlrpc_validator_ajax_calls_response { margin-top: 0.5rem; }
@@ -383,7 +383,7 @@ span.errortiptext::after {
 
 /* ---------- Log viewer ---------- */
 #xmlrpc_validator_log_view_switcher {
-	display: inline-block;
+	display: block; /* block so the column's auto margins align it with the card */
 	margin-top: 1.1rem;
 	font-size: 0.9rem;
 	font-weight: 600;
@@ -409,14 +409,14 @@ span.errortiptext::after {
 }
 
 /* ---------- Tables (log + error report) ---------- */
-table {
+.xml-rpc-validator-page table {
 	width: 100%;
 	border-collapse: collapse;
 	background: transparent;
 	font-size: 0.85rem;
 }
 
-th {
+.xml-rpc-validator-page th {
 	text-align: left;
 	font-weight: 700;
 	color: var(--text-muted);
@@ -426,7 +426,7 @@ th {
 	white-space: nowrap;
 }
 
-td {
+.xml-rpc-validator-page td {
 	padding: 0.55rem 0.7rem;
 	border-top: 1px solid var(--border);
 	vertical-align: top;
@@ -445,7 +445,7 @@ tr.odd td, tbody tr:nth-child(even) td { background: var(--surface-2); }
 ul.xml_rpc_error { list-style: none; padding: 0; margin: 0; }
 
 /* ---------- Footer ---------- */
-footer, footer.site-footer {
+.xml-rpc-validator-page footer, .xml-rpc-validator-page footer.site-footer {
 	margin-top: 1.8rem;
 	padding-top: 1.2rem;
 	border-top: 1px solid var(--border);
@@ -453,9 +453,9 @@ footer, footer.site-footer {
 	font-size: 0.85rem;
 	text-align: center;
 }
-footer .footer-content { margin: 0 auto; }
-footer p { margin: 0; }
-footer a { font-weight: 600; }
+.xml-rpc-validator-page footer .footer-content { margin: 0 auto; }
+.xml-rpc-validator-page footer p { margin: 0; }
+.xml-rpc-validator-page footer a { font-weight: 600; }
 
 /* ---------- Responsive ---------- */
 @media (max-width: 600px) {
@@ -467,3 +467,5 @@ footer a { font-weight: 600; }
 	.button-primary { width: 100%; }
 	th, td { padding: 0.5rem 0.55rem; }
 }
+
+.xml-rpc-validator-page .xrv-note { color: var(--text-muted); font-size: 0.85rem; font-style: normal; }

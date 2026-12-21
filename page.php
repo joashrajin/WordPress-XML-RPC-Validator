@@ -1,260 +1,369 @@
 <?php
-include( dirname(__FILE__) . '/header.php' );
+/**
+ * Template for the validator page (selected by xml_rpc_validator_page_template()).
+ *
+ * Flow: home form -> check_step1 (discover + validate the endpoint) ->
+ * check_step2 (sign in, list blogs) -> deep test via AJAX.
+ * Every step that makes outbound requests needs a POST with a valid nonce and
+ * is rate limited. A link with ?auto_check=true&site_url=... pre-fills the home
+ * form and submits it from the visitor's browser.
+ */
 
-$action = isset($_REQUEST['action']) ? $_REQUEST['action'] : 'home';
-// validate action so as to default input screen
-if ( ! in_array( $action, array( 'home', 'check_step1', 'check_step2' ), true ) )
-	$action = 'home';
-//check if we need to by-pass the home screen: this means &auto_check is in the request
-$auto_check = isset( $_GET['auto_check'] ) && $_GET['auto_check'] === 'true' ? true : false;
+defined( 'ABSPATH' ) || exit;
 
+global $xml_rpc_validator_utils, $ua_info;
+require_once __DIR__ . '/commons.php';
+
+// Never act on a request made by a validator: that is how request loops start.
+if ( xml_rpc_validator_loop_detected() ) {
+	status_header( 508, 'Loop Detected' ); // WordPress has no built-in description for 508, and silently skips codes it cannot describe
+	header( 'Content-Type: text/plain; charset=utf-8' );
+	echo 'Refusing to run: this request came from an XML-RPC validator.';
+	return;
+}
+
+if ( ! defined( 'DONOTCACHEPAGE' ) ) {
+	define( 'DONOTCACHEPAGE', true ); // pages carry nonces and, after step 1, credentials
+}
+nocache_headers();
+send_frame_options_header();
+
+$xrv_is_post = isset( $_SERVER['REQUEST_METHOD'] ) && 'POST' === $_SERVER['REQUEST_METHOD'];
+$xrv_action  = $xrv_is_post ? xml_rpc_validator_post( 'action' ) : '';
+if ( ! in_array( $xrv_action, array( 'check_step1', 'check_step2' ), true ) ) {
+	$xrv_action = 'home';
+}
+$xrv_auto_check = ( 'home' === $xrv_action && 'true' === xml_rpc_validator_get( 'auto_check' ) );
+
+/** Rate-limit, then take a concurrency slot. Returns '' or an error message. */
+$xrv_gate = function ( $limits ) {
+	foreach ( $limits as $bucket => $key ) {
+		$hit = XML_RPC_Validator_Limits::hit( $bucket, $key );
+		if ( is_wp_error( $hit ) ) {
+			return $hit->get_error_message();
+		}
+	}
+	$slot = XML_RPC_Validator_Limits::acquire_slot();
+	return is_wp_error( $slot ) ? $slot->get_error_message() : '';
+};
+
+include __DIR__ . '/header.php';
 ?> <div id="xmlrpc_validator_main"> <?php
 
-if ( 'home' == $action && !$auto_check ) :
+if ( 'home' === $xrv_action ) :
 
-	if ( function_exists('wp_nonce_field') )
-		$nonce_content = wp_nonce_field('checkstep1', 'name_of_nonce_field_checkstep1',true, false);
-	else
-		$nonce_content = '';
-				
-	// esc_url() is the correct escaper for a URL in an HTML attribute (it encodes quotes);
-	// wrapping it in esc_attr() would double-encode '&' and break query-string URLs.
-	$site_url =  isset( $_REQUEST['site_url'] ) ? esc_url( $_REQUEST['site_url'] ) : 'http://';
-?>
-	<form name="loginform" id="loginform" action="#" method="post" onSubmit="return xml_rpc_validator.check_url();">
-		<?php echo $nonce_content; ?>
+	$prefill_url = xml_rpc_validator_get( 'site_url' );
+	$prefill_ua  = xml_rpc_validator_get( 'user_agent' );
+	$has_ua      = '' !== $prefill_ua;
+	?>
+	<form name="loginform" id="loginform" action="<?php echo esc_url( get_permalink( get_the_ID() ) ); ?>" method="post" onSubmit="return xml_rpc_validator.check_url();">
+		<?php wp_nonce_field( 'checkstep1', 'name_of_nonce_field_checkstep1', false ); ?>
 		<p class="intro">Enter the address of a WordPress site to check that its XML-RPC endpoint is reachable and working.</p>
 		<div class="tipcontainer"><span class="errortipwrap"><span class="errortiptext">Please Try Again</span></span></div>
 		<span id="url-loading" class="loading" style="display: none;"></span>
 		<p>
 			<label for="site_url" title="Address of site to Validate">Address</label>
-			<input type='text' name='site_url' id='site_url' class='input' value='<?php echo $site_url; ?>' size='30' tabindex='10' placeholder='https://example.com' autocomplete='url' autocapitalize='none' spellcheck='false'/>
+			<input type='text' name='site_url' id='site_url' class='input' value='<?php echo esc_attr( $prefill_url ); ?>' size='30' tabindex='10' placeholder='https://example.com' autocomplete='url' autocapitalize='none' spellcheck='false'/>
 		</p>
 		<a href="#" id="xmlrpc_validator_advanced_settings_switcher" onclick="xml_rpc_validator.toggle_advanced_settings( ); return false;">More Options</a>
 		<fieldset id="xmlrpc_validator_advanced_settings" style="display:none;">
 			<p>
-			<label for="user_agent_selection"><?php _e('User Agent'); ?></label>
+			<label for="user_agent_selection"><?php _e( 'User Agent' ); ?></label>
 				<select id="user_agent_selection">
-				  <?php if (!isset($_REQUEST['user_agent'])) { ?>
+				<?php if ( ! $has_ua ) { ?>
 				  <option value="custom">Custom User Agent</option>
 				  <option selected="selected" value="WordPress XML-RPC Client">WordPress XML-RPC Client</option>
-				  <?php } else { ?>
+				<?php } else { ?>
 				  <option selected="selected" value="">Custom User Agent</option>
 				  <option value="WordPress XML-RPC Client">WordPress XML-RPC Client</option>
-                  <?php } ?>
+				<?php } ?>
 				  <option value="wp-android/2.6.4 (Android 4.3; en_US; samsung GT-I9505/jfltezh)">WordPress for Android</option>
 				  <option value="wp-iphone/4.8.1 (iPhone OS 8.1.3, iPad) Mobile">WordPress for iOS</option>
 				  <option value="wp-blackberry/1.6">WordPress for BlackBerry</option>
 				  <option value="wp-nokia/1.0">WordPress for Nokia</option>
 				  <option value="wp-windowsphone/1.5">WordPress for Windows Phone7</option>
 				</select>
-				<?php if (!isset($_REQUEST['user_agent'])) { ?>
-					<input type='text' name='user_agent' id='user_agent' class='input' value='WordPress XML-RPC Client/1.1' size='70' tabindex='10'/>
-				<?php } else { ?>
-					<input type='text' name='user_agent' id='user_agent' class='input' value='<?php echo esc_attr($_REQUEST['user_agent']); ?>' size='70' tabindex='10'/>
-				<?php } ?>
+				<input type='text' name='user_agent' id='user_agent' class='input' value='<?php echo esc_attr( $has_ua ? $prefill_ua : 'WordPress XML-RPC Client/1.1' ); ?>' size='70' tabindex='10'/>
 			</p>
 			<br/>
 			<p>
-				<label for="enable_401_auth"><?php _e('Enable HTTP Auth'); ?></label>
-				<input type="checkbox" name="enable_401_auth" value="yes" />
+				<label for="enable_401_auth_checkbox"><?php _e( 'Enable HTTP Auth' ); ?></label>
+				<input type="checkbox" name="enable_401_auth" id="enable_401_auth_checkbox" value="yes" />
 			</p>
 			<p style="margin-top:10px">
-				<label for="HTTP_auth_user_login"><?php _e('Username'); ?></label>
-				<input type="text" name="HTTP_auth_user_login" id="HTTP_auth_user_login" class="input" value="" size="20" tabindex="200" />
+				<label for="HTTP_auth_user_login"><?php _e( 'Username' ); ?></label>
+				<input type="text" name="HTTP_auth_user_login" id="HTTP_auth_user_login" class="input" value="" size="20" tabindex="200" autocomplete="off" />
 			</p>
 			<p style="margin-top:10px;margin-bottom:10px;">
-				<label for="HTTP_auth_user_pass"><?php _e('Password'); ?></label>
-				<input type="password" name="HTTP_auth_user_pass" id="HTTP_auth_user_pass" class="input" value="" size="20" tabindex="210" />
+				<label for="HTTP_auth_user_pass"><?php _e( 'Password' ); ?></label>
+				<input type="password" name="HTTP_auth_user_pass" id="HTTP_auth_user_pass" class="input" value="" size="20" tabindex="210" autocomplete="new-password" />
 			</p>
 		</fieldset>
-		
+
 		<p class="submit_button">
-			<input type="submit" name="wp-submit" id="wp-submit" value="<?php esc_attr_e('Check');?>" />
+			<input type="submit" name="wp-submit" id="wp-submit" value="<?php esc_attr_e( 'Check' ); ?>" />
 		</p>
-		
+
 		<input type="hidden" name="action" value="check_step1"/>
 	</form>
-<?php 
-elseif ( 'check_step1' == $action || ('home' == $action && $auto_check) ) : //2nd page
-		$permalink = get_permalink( get_the_ID() );
-		$pre_check_error_message = null;
-		$nonce_field_checkstep1 = isset( $_REQUEST['name_of_nonce_field_checkstep1'] ) ? $_REQUEST['name_of_nonce_field_checkstep1'] : '';
-		if (!$auto_check && !wp_verify_nonce($nonce_field_checkstep1, 'checkstep1') ) {
-			$pre_check_error_message = "Sorry, your nonce did not verify.";
+	<?php if ( $xrv_auto_check && '' !== $prefill_url ) : ?>
+	<script>
+	/* ?auto_check=true: submit the pre-filled form from the browser. */
+	document.addEventListener( 'DOMContentLoaded', function () {
+		var form = document.getElementById( 'loginform' );
+		if ( form && window.xml_rpc_validator && xml_rpc_validator.check_url() ) {
+			form.submit();
+		}
+	} );
+	</script>
+	<?php endif; ?>
+	<?php
+
+elseif ( 'check_step1' === $xrv_action ) :
+
+	$error              = '';
+	$unescaped_site_url = '';
+	$scheme_added       = false;
+	if ( ! wp_verify_nonce( xml_rpc_validator_post( 'name_of_nonce_field_checkstep1' ), 'checkstep1' ) ) {
+		$error = 'Sorry, your session expired. Please go back and try again.';
+	} else {
+		$unescaped_site_url = trim( xml_rpc_validator_post( 'site_url' ) );
+		if ( in_array( $unescaped_site_url, array( '', 'http://', 'https://', 'Enter a blog URL' ), true ) ) {
+			$error = __( 'Please enter a blog URL' );
 		} else {
-			//check the URL here
-			$unescaped_site_url = isset( $_REQUEST['site_url'] ) ? $_REQUEST['site_url'] : '';
-			
-			if ( empty( $unescaped_site_url ) ) {
-				$pre_check_error_message = __( 'Please enter a blog URL' );
-			} elseif ( 'Enter a blog URL' == $unescaped_site_url || 'http://' == $unescaped_site_url ) {
-				$pre_check_error_message = __( 'Please enter a blog URL' );
-			} elseif ( ! empty( $unescaped_site_url ) ) {
-				$base_url = preg_replace( '|^(?:https?://)?([^/]+).*$|i', '$1', $unescaped_site_url );
-				/* Check this is a valid URL */
-				if ( ! preg_match( '/^[-.a-z0-9]+$/i', $base_url ) ) {
-					$pre_check_error_message = __( 'invalid_url' );
-				}
+			if ( ! preg_match( '#^[a-z][a-z0-9+.\-]*://#i', $unescaped_site_url ) ) {
+				$unescaped_site_url = 'https://' . $unescaped_site_url; // prefer an encrypted connection
+				$scheme_added       = true;
+			}
+			$base_url = preg_replace( '|^(?:https?://)?([^/?#]+).*$|i', '$1', $unescaped_site_url );
+			if ( ! is_string( $base_url ) || ! preg_match( '/^[-.a-z0-9]+(:\d{1,5})?$/i', $base_url ) ) {
+				$error = __( 'Please enter a valid blog URL, for example https://example.com' );
 			}
 		}
+	}
+	if ( '' === $error ) {
+		$error = $xrv_gate(
+			array(
+				'check'  => XML_RPC_Validator_Limits::client_key(),
+				'global' => 'all',
+			)
+		);
+	}
 
-		if ( ! empty( $pre_check_error_message ) ) :
-			?><p class="cross"><?php echo $pre_check_error_message; ?></p>
-			<?php 
-		else :
-			$client = new Blog_Validator( esc_url_raw( $_REQUEST['site_url'] ) );
-			$site_url = esc_url($unescaped_site_url);
-			//Set the UserAgent (kept raw so the exact UA is sent; escaped only at HTML output)
-			$user_agent_selected = isset( $_REQUEST['user_agent'] ) ? $_REQUEST['user_agent'] : "WordPress XML-RPC Client";
-			$client -> setUserAgent($user_agent_selected);
-			//Enable the HTTP Auth if selected
-			$enable_401_auth= ! empty( $_REQUEST['enable_401_auth'] );
-			$HTTP_auth_user_login = isset( $_REQUEST['HTTP_auth_user_login'] ) ? stripslashes( $_REQUEST['HTTP_auth_user_login'] ) : '';
-			$HTTP_auth_user_pass  = isset( $_REQUEST['HTTP_auth_user_pass'] )  ? stripslashes( $_REQUEST['HTTP_auth_user_pass'] )  : '';
-			if($enable_401_auth) {
-				xml_rpc_validator_logIO("O", "HTTP auth enabled");
-				$client -> setHTTPCredential( $HTTP_auth_user_login, $HTTP_auth_user_pass );
+	if ( '' !== $error ) :
+		?><p class="cross xrv-banner"><?php echo esc_html( $error ); ?></p>
+		<?php
+	else :
+		XML_RPC_Validator_HTTP::start_run();
+		$user_agent_selected = xml_rpc_validator_post( 'user_agent' );
+		if ( '' === $user_agent_selected ) {
+			$user_agent_selected = 'WordPress XML-RPC Client';
+		}
+		$enable_401_auth      = '' !== xml_rpc_validator_post( 'enable_401_auth' );
+		$HTTP_auth_user_login = xml_rpc_validator_post( 'HTTP_auth_user_login' );
+		$HTTP_auth_user_pass  = xml_rpc_validator_post( 'HTTP_auth_user_pass' );
+
+		if ( $enable_401_auth ) {
+			xml_rpc_validator_logIO( 'O', 'HTTP auth enabled' );
+		}
+		$make_client = function ( $url ) use ( $user_agent_selected, $enable_401_auth, $HTTP_auth_user_login, $HTTP_auth_user_pass ) {
+			$client = new Blog_Validator( esc_url_raw( $url ) );
+			$client->setUserAgent( $user_agent_selected );
+			if ( $enable_401_auth ) {
+				$client->setHTTPCredential( $HTTP_auth_user_login, $HTTP_auth_user_pass );
 			}
-			
-			$xmlrpcEndpointURL = $client->find_and_validate_xmlrpc_endpoint();
-				
-			if( is_wp_error( $xmlrpcEndpointURL ) ) {
-				?><p class="cross">Failed to check your site at <?php echo $site_url; ?> because of the following error: </p>
-				<?php echo $xml_rpc_validator_utils->printErrors($xmlrpcEndpointURL); 
-			} else {
-				$xmlrpcEndpointURL = esc_url($xmlrpcEndpointURL);
-				?><p class="tick"style="margin-bottom:10px;"><b>Congratulations! Your site passed the first check.</b>
-				<br /><br />You can add the blog within the mobile app using the following URL: <em><?php echo ($xmlrpcEndpointURL); ?></em>
+			return $client;
+		};
+
+		$client            = $make_client( $unescaped_site_url );
+		$xmlrpcEndpointURL = $client->find_and_validate_xmlrpc_endpoint();
+
+		// No scheme was typed and HTTPS could not connect (or the site sends HTTPS
+		// visitors to plain HTTP): try plain HTTP once, as the validator did before
+		// it preferred HTTPS. Never with HTTP Basic credentials, which would then
+		// travel unencrypted without the user having chosen http://.
+		$https_failed = $scheme_added && is_wp_error( $xmlrpcEndpointURL ) && in_array( $xmlrpcEndpointURL->get_error_code(), array( 'http_request_failed', 'insecure_redirect' ), true );
+		$http_hint    = '';
+		if ( $https_failed && $enable_401_auth ) {
+			$http_hint = 'The site could not be reached over HTTPS. If it only supports plain HTTP, enter its address starting with http:// (your HTTP Basic password will then be sent unencrypted).';
+		} elseif ( $https_failed ) {
+			xml_rpc_validator_logIO( 'O', 'Could not connect over HTTPS; trying plain HTTP because no scheme was entered.' );
+			$unescaped_site_url = 'http://' . substr( $unescaped_site_url, strlen( 'https://' ) );
+			$client             = $make_client( $unescaped_site_url );
+			$xmlrpcEndpointURL  = $client->find_and_validate_xmlrpc_endpoint();
+		}
+
+		if ( is_wp_error( $xmlrpcEndpointURL ) ) {
+			?><p class="cross xrv-banner">Failed to check your site at <?php echo esc_html( $unescaped_site_url ); ?> because of the following error: </p>
+			<?php
+			echo $xml_rpc_validator_utils->printErrors( $xmlrpcEndpointURL ); // Escaped inside printErrors().
+			if ( '' !== $http_hint ) {
+				?><p><?php echo esc_html( $http_hint ); ?></p><?php
+			}
+		} else {
+			$endpoint_host   = (string) wp_parse_url( $xmlrpcEndpointURL, PHP_URL_HOST );
+			$endpoint_scheme = strtolower( (string) wp_parse_url( $xmlrpcEndpointURL, PHP_URL_SCHEME ) );
+			?><p class="tick xrv-banner" style="margin-bottom:10px;"><b>Congratulations! Your site passed the first check.</b>
+			<br /><br />You can add the blog within the mobile app using the following URL: <em><?php echo esc_html( $xmlrpcEndpointURL ); ?></em>
+			</p>
+			<form name="credentialInfoform" id="credentialInfoform" action="<?php echo esc_url( get_permalink( get_the_ID() ) ); ?>" method="post" autocomplete="off">
+				<p>Please insert your credentials below to start a deep test of the blog.
+				Your username and password are sent to <strong><?php echo esc_html( $endpoint_host ); ?></strong> and, during the deep test, to the blog you pick from the list it returns. They are not stored.</p>
+				<?php if ( 'https' !== $endpoint_scheme ) : ?>
+				<p class="cross xrv-banner">Warning: this endpoint uses plain HTTP, so your password would be sent unencrypted.</p>
+				<?php endif; ?>
+				<?php wp_nonce_field( 'checkstep2', 'name_of_nonce_field_checkstep2', false ); ?>
+				<p style="margin-top:10px">
+					<label for="xrv_user_login"><?php _e( 'Username' ); ?></label>
+					<input type="text" name="xrv_user_login" id="xrv_user_login" class="input" value="" size="20" tabindex="20" autocomplete="off" />
 				</p>
-				<form name="credentialInfoform" id="credentialInfoform" action="#" method="post">
-					<p>Please insert your credentials below to start a deep test of the blog. (Credentials will not be stored or sent to 3rd party sites)</p>
-					<?php if ( function_exists('wp_nonce_field') )	echo wp_nonce_field('checkstep2', 'name_of_nonce_field_checkstep2',true, false); ?>
-					<p style="margin-top:10px">
-						<label for="user_login"><?php _e('Username'); ?></label>
-						<input type="text" name="user_login" id="user_login" class="input" value="" size="20" tabindex="20" />
-					</p>
-					<p style="margin-top:10px;margin-bottom:10px;">
-						<label for="user_pass"><?php _e('Password'); ?></label>
-						<input type="password" name="user_pass" id="user_pass" class="input" value="" size="20" tabindex="30" />
-					</p>
-					<p class="submit_button">
-						<input type="submit" name="wp-submit" id="wp-submit" class="button-primary" value="<?php esc_attr_e('Check'); ?>" onClick="return xml_rpc_validator.check_credentials();" tabindex="1000" />
-					</p>
-
-					<input type="hidden" name="site_url" value="<?php echo $site_url; ?>"/>
-					<input type="hidden" name="xmlrpc_url" value="<?php echo ($xmlrpcEndpointURL); ?>"/>
-					<input type="hidden" name="action" value="check_step2"/>
-					<input type="hidden" name="user_agent" value="<?php echo esc_attr($user_agent_selected); ?>"/>
-
-				<?php if ( $enable_401_auth ) { ?>
-					<input type="hidden" name="enable_401_auth" value="yes" />
-					<input type="hidden" name="HTTP_auth_user_login" value="<?php echo esc_attr($HTTP_auth_user_login); ?>" />
-					<input type="hidden" name="HTTP_auth_user_pass" value="<?php echo esc_attr($HTTP_auth_user_pass); ?>" />
-				<?php } ?>
-				</form>
-			<?php } ?>
-		<?php 
-		endif; 
-elseif ( 'check_step2' == $action ) : //3rd page 
-	$permalink = get_permalink( get_the_ID() );
-	
-	$nonce_field_checkstep2 = isset( $_REQUEST['name_of_nonce_field_checkstep2'] ) ? $_REQUEST['name_of_nonce_field_checkstep2'] : '';
-	if ( !wp_verify_nonce($nonce_field_checkstep2, 'checkstep2') ) :
-		echo ('Sorry, your nonce did not verify.');
-	else :	
-		$site_url = isset($_REQUEST['site_url']) ? $_REQUEST['site_url'] : '';
-		$xmlrpc_url = isset($_REQUEST['xmlrpc_url']) ? $_REQUEST['xmlrpc_url'] : '';
-	
-		$req_user_login = isset( $_REQUEST['user_login'] ) ? $_REQUEST['user_login'] : '';
-		$req_user_pass  = isset( $_REQUEST['user_pass'] )  ? $_REQUEST['user_pass']  : '';
-
-		$client = new Blog_Validator( esc_url_raw ( $site_url ) );
-		$client->xmlrpc_endpoint_URL = esc_url_raw ( $xmlrpc_url );
-		$client->setWPCredential( $req_user_login, $req_user_pass );
-		//Set the UserAgent (kept raw so the exact UA is sent; escaped only at HTML output)
-		$user_agent_selected = isset( $_REQUEST['user_agent'] ) ? $_REQUEST['user_agent'] : '';
-		$client -> setUserAgent($user_agent_selected);
-		//Enable HTTP Auth if selected
-		$enable_401_auth = ! empty( $_REQUEST['enable_401_auth'] );
-		$req_http_login = isset( $_REQUEST['HTTP_auth_user_login'] ) ? $_REQUEST['HTTP_auth_user_login'] : '';
-		$req_http_pass  = isset( $_REQUEST['HTTP_auth_user_pass'] )  ? $_REQUEST['HTTP_auth_user_pass']  : '';
-		if($enable_401_auth) {
-			xml_rpc_validator_logIO("O", "HTTP auth enabled");
-			$client -> setHTTPCredential( $req_http_login, $req_http_pass );
-		}
-	
-		$basicCallsRes = $client->getUsersBlogs();
-	
-		if( is_wp_error( $basicCallsRes ) ) {
-			echo $xml_rpc_validator_utils->printErrors($basicCallsRes);
-		} else {
-			if( ! empty($client->userBlogs)) {
-				?>
-				<form name="xml_rpc_single_site_form" id="xml_rpc_single_site_form" action="#" method="post" onsubmit="return false;">
-				<p>Please select the blog you wanna test:</p>	
-				<?php foreach ($client->userBlogs as $blog) {
-					// $blog values come from the remote XML-RPC server: escape before rendering.
-					$blog_xmlrpc = isset( $blog['xmlrpc'] ) ? $blog['xmlrpc'] : '';
-					$blog_name   = isset( $blog['blogName'] ) ? $blog['blogName'] : '';
-					echo '<p style="margin-top:10px"><label><input type="radio" name="single_site_xmlrpc_url" value="'.esc_attr( $blog_xmlrpc ).'"> '.esc_html( $blog_name ).' - '.esc_html( $blog_xmlrpc ).'</label></p>';
-				}//end foreach
-				?>
-				<input type="hidden" name="user_login" id="user_login" value="<?php echo esc_attr($req_user_login); ?>"/>
-				<input type="hidden" name="user_pass" id="user_pass" value="<?php echo esc_attr($req_user_pass); ?>"/>
-				<input type="hidden" name="site_url" value="<?php echo esc_url( $site_url ); ?>"/>
-				<input type="hidden" name="xmlrpc_url" value="<?php echo esc_url($xmlrpc_url); ?>"/>
-				<input type="hidden" name="user_agent" id="user_agent" value="<?php echo esc_attr($user_agent_selected); ?>"/>
-				
-				<?php if ($enable_401_auth){ ?>
-					<input type="hidden" id="enable_401_auth" name="enable_401_auth" value="yes" />
-					<input type="hidden" id="HTTP_auth_user_login" name="HTTP_auth_user_login" value="<?php echo esc_attr($req_http_login); ?>" />
-					<input type="hidden" id="HTTP_auth_user_pass" name="HTTP_auth_user_pass" value="<?php echo esc_attr($req_http_pass); ?>" />
-				<?php } ?>
+				<p style="margin-top:10px;margin-bottom:10px;">
+					<label for="xrv_user_pass"><?php _e( 'Password' ); ?></label>
+					<input type="password" name="xrv_user_pass" id="xrv_user_pass" class="input" value="" size="20" tabindex="30" autocomplete="new-password" />
+				</p>
 				<p class="submit_button">
-				<input type="submit" name="xml_rpc_single_site_form-submit" id="xml_rpc_single_site_form-submit" class="button-primary" value="<?php esc_attr_e('Check') ?>" tabindex="1000"/>
+					<input type="submit" name="wp-submit" id="wp-submit" class="button-primary" value="<?php esc_attr_e( 'Check' ); ?>" onClick="return xml_rpc_validator.check_credentials();" tabindex="1000" />
 				</p>
-				</form>
-				<div id="xmlrpc_validator_ajax_calls_response" style="display:none">
-						<p id="check_wp_version" class="wait">WordPress Version</p>
-						<p id="xml_rpc_error_check_wp_version" class="xml_rpc_error" style="display:none"></p>
-				
-						<p id="get_options" class="wait">wp.getOptions</p>
-						<p id="xml_rpc_error_get_options" class="xml_rpc_error" style="display:none"></p>
-						
-						<p id="get_post_formats" class="wait">wp.getPostFormats</p>
-						<p id="xml_rpc_error_get_post_formats" class="xml_rpc_error" style="display:none"></p>
-						
-						<p id="get_categories" class="wait">wp.getCategories</p>
-						<p id="xml_rpc_error_get_categories" class="xml_rpc_error" style="display:none"></p>
-						
-						<p id="get_tags" class="wait">wp.getTags</p>
-						<p id="xml_rpc_error_get_tags" class="xml_rpc_error" style="display:none"></p>
-						
-						<p id="get_post_status_list" class="wait">wp.getPostStatusList</p>
-						<p id="xml_rpc_error_get_post_status_list" class="xml_rpc_error" style="display:none"></p>
-						
-						<p id="get_comments" class="wait">wp.getComments</p>
-						<p id="xml_rpc_error_get_comments" class="xml_rpc_error" style="display:none"></p>
-						
-						<p id="get_page_list" class="wait">wp.getPageList</p>
-						<p id="xml_rpc_error_get_page_list" class="xml_rpc_error" style="display:none"></p>
-						
-						<p id="upload_picture" class="wait">metaWeblog.newMediaObject</p>
-						<p id="xml_rpc_error_upload_picture" class="xml_rpc_error" style="display:none"></p>
-						
-					<!-- just to test 
-					<p>Another Round? <a href="#" onclick="jq('#xml_rpc_single_site_form').fadeIn('fast'); jq('#xmlrpc_validator_ajax_calls_response').fadeOut('fast');">yes</a>
-					-->	
-				</div>
-			<?php 
-			}
+
+				<input type="hidden" name="site_url" value="<?php echo esc_attr( $unescaped_site_url ); ?>"/>
+				<input type="hidden" name="xmlrpc_url" value="<?php echo esc_attr( $xmlrpcEndpointURL ); ?>"/>
+				<input type="hidden" name="xmlrpc_token" value="<?php echo esc_attr( xml_rpc_validator_endpoint_token( $xmlrpcEndpointURL ) ); ?>"/>
+				<input type="hidden" name="action" value="check_step2"/>
+				<input type="hidden" name="user_agent" value="<?php echo esc_attr( $user_agent_selected ); ?>"/>
+				<?php if ( $enable_401_auth ) { ?>
+				<input type="hidden" name="enable_401_auth" value="yes" />
+				<input type="hidden" name="HTTP_auth_user_login" value="<?php echo esc_attr( $HTTP_auth_user_login ); ?>" />
+				<input type="hidden" name="HTTP_auth_user_pass" value="<?php echo esc_attr( $HTTP_auth_user_pass ); ?>" />
+				<?php } ?>
+			</form>
+			<?php
 		}
 	endif;
-	
-endif; ?>
-</div> 
-<?php include( dirname(__FILE__) . '/footer.php' );  ?>
-</body>
-</html>
 
+elseif ( 'check_step2' === $xrv_action ) :
+
+	$error      = '';
+	$site_url   = xml_rpc_validator_post( 'site_url' );
+	$xmlrpc_url = xml_rpc_validator_post( 'xmlrpc_url' );
+	$login      = xml_rpc_validator_post( 'xrv_user_login' );
+	$password   = xml_rpc_validator_post( 'xrv_user_pass' );
+
+	if ( ! wp_verify_nonce( xml_rpc_validator_post( 'name_of_nonce_field_checkstep2' ), 'checkstep2' ) ) {
+		$error = 'Sorry, your session expired. Please start the check again.';
+	} elseif ( ! xml_rpc_validator_endpoint_token_valid( $xmlrpc_url, xml_rpc_validator_post( 'xmlrpc_token' ) ) ) {
+		$error = 'Sorry, this check has expired. Please start it again.';
+	} elseif ( '' === $login || '' === $password ) {
+		$error = 'Please enter a username and password.';
+	}
+	if ( '' === $error ) {
+		$error = $xrv_gate(
+			array(
+				'login'  => XML_RPC_Validator_Limits::client_key(),
+				'target' => XML_RPC_Validator_Limits::target_key( $xmlrpc_url ),
+				'global' => 'all',
+			)
+		);
+	}
+
+	if ( '' !== $error ) :
+		?><p class="cross xrv-banner"><?php echo esc_html( $error ); ?></p>
+		<?php
+	else :
+		XML_RPC_Validator_HTTP::start_run();
+		$client = new Blog_Validator( esc_url_raw( $site_url ) );
+		$client->xmlrpc_endpoint_URL = $xmlrpc_url;
+		$client->setWPCredential( $login, $password );
+		$user_agent_selected = xml_rpc_validator_post( 'user_agent' );
+		$client->setUserAgent( $user_agent_selected );
+
+		$enable_401_auth = '' !== xml_rpc_validator_post( 'enable_401_auth' );
+		$req_http_login  = xml_rpc_validator_post( 'HTTP_auth_user_login' );
+		$req_http_pass   = xml_rpc_validator_post( 'HTTP_auth_user_pass' );
+		if ( $enable_401_auth ) {
+			xml_rpc_validator_logIO( 'O', 'HTTP auth enabled' );
+			$client->setHTTPCredential( $req_http_login, $req_http_pass );
+		}
+
+		$basicCallsRes = $client->getUsersBlogs();
+
+		if ( is_wp_error( $basicCallsRes ) ) {
+			echo $xml_rpc_validator_utils->printErrors( $basicCallsRes ); // Escaped inside printErrors().
+		} elseif ( empty( $client->userBlogs ) ) {
+			?><p class="cross xrv-banner">The site did not return any blogs for this account.</p>
+			<?php
+		} else {
+			?>
+			<form name="xml_rpc_single_site_form" id="xml_rpc_single_site_form" action="#" method="post" onsubmit="return false;" autocomplete="off">
+			<p>Please select the blog you wanna test:</p>
+			<?php
+			$endpoint_https = 'https' === strtolower( (string) wp_parse_url( $xmlrpc_url, PHP_URL_SCHEME ) );
+			$endpoint_host  = strtolower( (string) wp_parse_url( $xmlrpc_url, PHP_URL_HOST ) );
+			foreach ( $client->userBlogs as $blog ) {
+				$blog_url = $blog['xmlrpc'];
+				// Do not downgrade: a blog on the same host as an HTTPS endpoint is tested over HTTPS.
+				if ( $endpoint_https && 'http' === strtolower( (string) wp_parse_url( $blog_url, PHP_URL_SCHEME ) ) && strtolower( (string) wp_parse_url( $blog_url, PHP_URL_HOST ) ) === $endpoint_host ) {
+					$blog_url = 'https://' . substr( $blog_url, strlen( 'http://' ) );
+				}
+				$notes = array();
+				if ( ! xml_rpc_validator_same_site( $xmlrpc_url, $blog_url ) ) {
+					/* translators: %s: host name. */
+					$notes[] = sprintf( 'a different site: your password will also be sent to %s', (string) wp_parse_url( $blog_url, PHP_URL_HOST ) );
+				}
+				if ( 'https' !== strtolower( (string) wp_parse_url( $blog_url, PHP_URL_SCHEME ) ) ) {
+					$notes[] = 'plain HTTP: your password would be sent unencrypted';
+				}
+				// Values come from the remote server: escape them, and sign the URL so
+				// the AJAX endpoint only accepts URLs that came from this list.
+				echo '<p style="margin-top:10px"><label><input type="radio" name="single_site_xmlrpc_url" value="' . esc_attr( $blog_url ) . '" data-token="' . esc_attr( xml_rpc_validator_endpoint_token( $blog_url ) ) . '"> ' . esc_html( $blog['blogName'] ) . ' - ' . esc_html( $blog_url ) . '</label>'
+					. ( $notes ? ' <em class="xrv-note">(' . esc_html( implode( '; ', $notes ) ) . ')</em>' : '' ) . '</p>';
+			}
+			?>
+			<input type="hidden" name="xrv_user_login" id="xrv_user_login" value="<?php echo esc_attr( $login ); ?>"/>
+			<input type="hidden" name="xrv_user_pass" id="xrv_user_pass" value="<?php echo esc_attr( $password ); ?>"/>
+			<input type="hidden" name="site_url" id="xrv_site_url" value="<?php echo esc_attr( $site_url ); ?>"/>
+			<input type="hidden" name="user_agent" id="user_agent" value="<?php echo esc_attr( $user_agent_selected ); ?>"/>
+			<?php if ( $enable_401_auth ) { ?>
+				<input type="hidden" id="enable_401_auth" name="enable_401_auth" value="yes" />
+				<input type="hidden" id="HTTP_auth_user_login" name="HTTP_auth_user_login" value="<?php echo esc_attr( $req_http_login ); ?>" />
+				<input type="hidden" id="HTTP_auth_user_pass" name="HTTP_auth_user_pass" value="<?php echo esc_attr( $req_http_pass ); ?>" />
+			<?php } ?>
+			<p class="submit_button">
+			<input type="submit" name="xml_rpc_single_site_form-submit" id="xml_rpc_single_site_form-submit" class="button-primary" value="<?php esc_attr_e( 'Check' ); ?>" tabindex="1000"/>
+			</p>
+			</form>
+			<div id="xmlrpc_validator_ajax_calls_response" style="display:none">
+					<p id="check_wp_version" class="wait">WordPress Version</p>
+					<p id="xml_rpc_error_check_wp_version" class="xml_rpc_error" style="display:none"></p>
+
+					<p id="get_options" class="wait">wp.getOptions</p>
+					<p id="xml_rpc_error_get_options" class="xml_rpc_error" style="display:none"></p>
+
+					<p id="get_post_formats" class="wait">wp.getPostFormats</p>
+					<p id="xml_rpc_error_get_post_formats" class="xml_rpc_error" style="display:none"></p>
+
+					<p id="get_categories" class="wait">wp.getCategories</p>
+					<p id="xml_rpc_error_get_categories" class="xml_rpc_error" style="display:none"></p>
+
+					<p id="get_tags" class="wait">wp.getTags</p>
+					<p id="xml_rpc_error_get_tags" class="xml_rpc_error" style="display:none"></p>
+
+					<p id="get_post_status_list" class="wait">wp.getPostStatusList</p>
+					<p id="xml_rpc_error_get_post_status_list" class="xml_rpc_error" style="display:none"></p>
+
+					<p id="get_comments" class="wait">wp.getComments</p>
+					<p id="xml_rpc_error_get_comments" class="xml_rpc_error" style="display:none"></p>
+
+					<p id="get_page_list" class="wait">wp.getPageList</p>
+					<p id="xml_rpc_error_get_page_list" class="xml_rpc_error" style="display:none"></p>
+
+					<p id="upload_picture" class="wait">metaWeblog.newMediaObject (uploads a small test image to the Media Library)</p>
+					<p id="xml_rpc_error_upload_picture" class="xml_rpc_error" style="display:none"></p>
+			</div>
+			<?php
+		}
+	endif;
+
+endif;
+?>
+</div>
+<?php include __DIR__ . '/footer.php';

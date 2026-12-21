@@ -8,8 +8,9 @@ If you're having throubles login into your site by using one of the WordPress mo
 
 It's possible to launch the validator by passing parameters to it.
 
-Available parameter are _site_url_ and _user_agent_.
-EX: http://xmlrpc.eritreo.it?user_agent=my-user-agent-here&site_url=daniloercoli.com
+Available parameters are _site_url_ and _user_agent_, which pre-fill the form.
+Add _auto_check=true_ to start the check straight away (the visitor's browser submits the pre-filled form).
+EX: https://example.com/xml-rpc-validator/?auto_check=true&user_agent=my-user-agent-here&site_url=example.org
 
 **Note**
 
@@ -28,12 +29,65 @@ This plugin does the following:
 - Find-download-parse the RSD Document
 - Test the XML-RPC endpoint calling system.listMethods
 - Verify that all methods are all available
-- Start a real call using dummy credentials and verify that the XML-RPC service is active
+- No sign-in attempt is made in this step (any XML-RPC login, even with empty credentials, can count as a failed login on the target, e.g. on sites that use Application Passwords); authentication is tested in step two with your own credentials
 
 = Steps Two
 - Get the user blogs
 - Start few XML-RPC calls and analyses the server response
-- Upload a small picture by using the metaWeblog.newMediaObject call (The picture is not published or attached to any post, but it will be available in the Media Library)
+- Upload a small (about 1 KB) picture by using the metaWeblog.newMediaObject call (The picture is not published or attached to any post, but it will be available in the Media Library, named xml-rpc-validator-test-NNNNNN.jpg)
+
+## Running it as a public service ##
+
+The validator page is public and anyone can use it. To keep that from harming the
+host site or third parties, it:
+
+- only contacts public addresses: every request, redirect hop, RSD link and
+  endpoint is checked, and curl is made to connect to exactly the checked address
+  (no loopback, private, link-local or cloud-metadata addresses). Host names
+  that curl would rewrite before connecting (percent-escapes, hex/decimal IP
+  forms) are refused, international names are converted to punycode first, and
+  only ports 80, 443 and 8080 are allowed (WordPress's `http_allowed_safe_ports`)
+- needs the PHP curl extension, and refuses to run when WordPress sends requests
+  through a proxy (the proxy would resolve names itself), unless you opt in with
+  the `xml_rpc_validator_allow_proxy` filter
+- refuses to run when the request itself comes from a validator (stops request loops)
+- limits each check: 10 s per request, 45 s per step, 2 MB per response, and
+  refuses RSD documents that contain a DTD
+- rate limits per visitor (IPv4 address, or IPv6 /64), per target site and
+  site-wide, and caps how many checks run at once
+- only accepts endpoints it discovered itself, and only the nine deep-test calls
+- only sends HTTP Basic credentials to the site you entered (or its subdomains),
+  never over a downgrade from HTTPS to HTTP, and never writes passwords to the log
+- tries HTTPS first when no scheme is typed, and falls back to plain HTTP only
+  when HTTPS cannot connect and no HTTP Basic credentials are involved
+
+Nothing from the plugin runs on the rest of the site: it only loads on its own page.
+
+### Filters for site owners ###
+
+- `xml_rpc_validator_client_ip`: return the real visitor IP. **Needed behind a
+  reverse proxy or CDN (e.g. Cloudflare)**, otherwise all visitors share the
+  proxy's IP and its rate limit. Only read a header your proxy sets and visitors
+  cannot spoof.
+- `xml_rpc_validator_rate_limits`: change the limits (`check_max`, `check_window`,
+  `login_max`, `login_window`, `target_max`, `target_window`, `global_max`,
+  `global_window`, `concurrency`). A `*_max` or `concurrency` of 0 disables that limit.
+- `xml_rpc_validator_allow_proxy`: return true to allow checks through the
+  WordPress outbound proxy (the address checks then rely on the proxy).
+- `xml_rpc_validator_allowed_internal_hosts`: host names that may resolve to
+  private addresses (e.g. an intranet site you want to check).
+- `xml_rpc_validator_time_budget` and `xml_rpc_validator_request_timeout`: seconds
+  allowed per step and per request.
+
+Example, in a small plugin or your theme's functions.php:
+
+    add_filter( 'xml_rpc_validator_client_ip', function ( $ip ) {
+        // Only if all traffic reaches the site through Cloudflare.
+        return isset( $_SERVER['HTTP_CF_CONNECTING_IP'] ) ? $_SERVER['HTTP_CF_CONNECTING_IP'] : $ip;
+    } );
+
+To restrict access instead, password-protect the validator page: the plugin
+respects WordPress page passwords.
 
 ## External libs ##
 

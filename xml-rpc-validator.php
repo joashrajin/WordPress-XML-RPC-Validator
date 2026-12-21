@@ -1,103 +1,99 @@
 <?php
-
 /*
 Plugin Name: XML-RPC Validator
-Version: 0.2
-Description: Checks the validity of the XML-RPC endpoint of a WordPress site, including detection of blocked/redirected endpoints. Hardened against SSRF/XSS/credential exposure with a modern, responsive UI.
+Version: 0.3
+Description: Checks the validity of the XML-RPC endpoint of a WordPress site, including detection of blocked/redirected endpoints. Runs as a public page with built-in abuse controls (address checks, rate limits, time and size limits).
 Author: Danilo E and Joash Rajin
 Author URI:
 Plugin URI: https://github.com/joashrajin/WordPress-XML-RPC-Validator
+Requires at least: 4.7
+Requires PHP: 7.0
 */
 
+defined( 'ABSPATH' ) || exit;
+
 global $wp_version;
-$exit_msg='XML-RPC validator requires WordPress 3.0 or newer. <a href="http://codex.wordpress.org/Upgrading_WordPress">Please update!</a>';
-if (version_compare($wp_version,"3.0","<"))
-{
-	exit ($exit_msg);
+if ( version_compare( $wp_version, '4.7', '<' ) || version_compare( PHP_VERSION, '7.0', '<' ) ) {
+	return; // Too old: do nothing rather than stop the whole site.
 }
 
-/**
- * global constant for the plugin directory
+define( 'XMLRPC_VALIDATOR_VERSION', '0.3' );
+define( 'XMLRPC_VALIDATOR_PLUGIN_DIR', __DIR__ );
+define( 'XMLRPC_VALIDATOR__PLUGIN_URL', plugins_url( '', __FILE__ ) );
+
+/*
+ * Nothing else is loaded here on purpose: commons.php (the validator itself) is
+ * required only by page.php and xml-rpc-validator-ajax.php, so the rest of the
+ * site is unaffected by this plugin.
  */
-define( 'XMLRPC_VALIDATOR_PLUGIN_DIR', dirname( __FILE__ ) );
-define( 'XMLRPC_VALIDATOR__PLUGIN_URL', plugins_url() . '/' . wp_basename( dirname( __FILE__ ) ) );
-define( 'XMLRPC_VALIDATOR__SITE_URL', get_site_url() );
 
-require_once 'commons.php';
-
-function get_custom_page_template($single_template) {
-	$options = get_option('xml_rpc_validator');
-	// get our pageId
-	$pageId = $options['pageId'];
-	if (get_the_ID() === $pageId) {
-		if( isset($_REQUEST['action']) &&  $_REQUEST['action'] == 'ajax_calls' ) {
-			$single_template = dirname( __FILE__ ) . '/xml-rpc-validator-ajax.php';
-		} else {
-			$single_template = dirname( __FILE__ ) . '/page.php';
-		}
-	}
-	return $single_template;
+/** ID of the page that hosts the validator, or 0. */
+function xml_rpc_validator_page_id() {
+	$options = get_option( 'xml_rpc_validator' );
+	return ( is_array( $options ) && ! empty( $options['pageId'] ) ) ? (int) $options['pageId'] : 0;
 }
-add_filter( 'page_template', "get_custom_page_template" ) ;
 
-register_activation_hook(__FILE__, 'xml_rpc_validator_activation');
-register_deactivation_hook(__FILE__, 'xml_rpc_validator_deactivation');
-function xml_rpc_validator_deactivation()
-{
-	$options = get_option('xml_rpc_validator');
-	// get our  pageId
-	$pageId=$options['pageId'];
-	// check if the actual post exists
-	$actual_post = get_post($pageId);
-	// check if the page is already created
-	if (!$pageId || !$actual_post || ($pageId!=$actual_post->ID))
-	{
-		//the page doesn't exists anymore
-	} else {
-		wp_update_post(array('ID' => $pageId, 'post_status' => 'draft'));
+/** Serve the validator (or its AJAX endpoint) on its own page. */
+function xml_rpc_validator_page_template( $template ) {
+	$page_id = xml_rpc_validator_page_id();
+	if ( ! $page_id || (int) get_the_ID() !== $page_id ) {
+		return $template;
+	}
+	if ( post_password_required( $page_id ) ) {
+		return $template; // Let the theme show the password form.
+	}
+	if ( isset( $_REQUEST['action'] ) && 'ajax_calls' === $_REQUEST['action'] ) {
+		return __DIR__ . '/xml-rpc-validator-ajax.php';
+	}
+	return __DIR__ . '/page.php';
+}
+add_filter( 'page_template', 'xml_rpc_validator_page_template' );
+
+register_activation_hook( __FILE__, 'xml_rpc_validator_activation' );
+register_deactivation_hook( __FILE__, 'xml_rpc_validator_deactivation' );
+
+function xml_rpc_validator_deactivation() {
+	$page_id = xml_rpc_validator_page_id();
+	$post    = $page_id ? get_post( $page_id ) : null;
+	if ( $post && 'page' === $post->post_type ) {
+		wp_update_post(
+			array(
+				'ID'          => $page_id,
+				'post_status' => 'draft',
+			)
+		);
 	}
 }
-function xml_rpc_validator_activation()
-{
-	$options = get_option('xml_rpc_validator');
-	// get our  pageId
-	$pageId=$options['pageId'];
-	// check if the actual post exists
-	$actual_post=get_post($pageId);
-	// check if the page is already created
-	if (!$pageId || !$actual_post || ($pageId!=$actual_post->ID))
-	{
-		// create the page and save it's ID
+
+function xml_rpc_validator_activation() {
+	$options = get_option( 'xml_rpc_validator' );
+	if ( ! is_array( $options ) ) {
+		$options = array();
+	}
+	$page_id = isset( $options['pageId'] ) ? (int) $options['pageId'] : 0;
+	$post    = $page_id ? get_post( $page_id ) : null;
+	if ( ! $post || 'page' !== $post->post_type ) {
 		$options['pageId'] = xml_rpc_validator_create_main_page();
-		update_option('xml_rpc_validator', $options);
+		update_option( 'xml_rpc_validator', $options );
 	} else {
-		//update the page status to publish. just a check.
-		wp_update_post(array('ID' => $pageId, 'post_status' => 'publish'));
+		wp_update_post(
+			array(
+				'ID'          => $page_id,
+				'post_status' => 'publish',
+			)
+		);
 	}
 }
 
-function xml_rpc_validator_create_main_page()
-{
-	// create post object
-	class mypost
-	{
-		var $post_title;
-		var $post_content;
-		var $post_status;
-		var $post_type; // can be 'page' or 'post'
-		var $comment_status; // open or closed for commenting
-	}
-	// initialize the post object
-	$mypost = new mypost();
-	// fill it with data
-	$mypost->post_title = 'XML-RPC Validator';
-	$mypost->post_content = '';
-	$mypost->post_status = 'publish';
-	$mypost->post_type = 'page';
-	$mypost->comment_status = 'closed';
-	// insert the post and return it's ID
-	return wp_insert_post($mypost);
+function xml_rpc_validator_create_main_page() {
+	$page_id = wp_insert_post(
+		array(
+			'post_title'     => 'XML-RPC Validator',
+			'post_content'   => '',
+			'post_status'    => 'publish',
+			'post_type'      => 'page',
+			'comment_status' => 'closed',
+		)
+	);
+	return is_wp_error( $page_id ) ? 0 : (int) $page_id;
 }
-
-?>
-
