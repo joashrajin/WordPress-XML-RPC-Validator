@@ -77,7 +77,12 @@ var xml_rpc_validator = {
 			);
 		},
 		check_url : function ( ) {
-			var myVariable = jq('#site_url').val();
+			var myVariable = jq.trim( jq('#site_url').val() || '' );
+			// Accept a bare host name: validate it as https://..., but submit it as typed so the
+			// server knows no scheme was chosen (it tries HTTPS first, then falls back to HTTP).
+			if ( myVariable && ! /^[a-z][a-z0-9+.\-]*:\/\//i.test( myVariable ) ) {
+				myVariable = 'https://' + myVariable;
+			}
 			if(/^([a-z]([a-z]|\d|\+|-|\.)*):(\/\/(((([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=]|:)*@)?((\[(|(v[\da-f]{1,}\.(([a-z]|\d|-|\.|_|~)|[!\$&'\(\)\*\+,;=]|:)+))\])|((\d|[1-9]\d|1\d\d|2[0-4]\d|25[0-5])\.(\d|[1-9]\d|1\d\d|2[0-4]\d|25[0-5])\.(\d|[1-9]\d|1\d\d|2[0-4]\d|25[0-5])\.(\d|[1-9]\d|1\d\d|2[0-4]\d|25[0-5]))|(([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=])*)(:\d*)?)(\/(([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=]|:|@)*)*|(\/((([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=]|:|@)+(\/(([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=]|:|@)*)*)?)|((([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=]|:|@)+(\/(([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=]|:|@)*)*)|((([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=]|:|@)){0})(\?((([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=]|:|@)|[\uE000-\uF8FF]|\/|\?)*)?(\#((([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=]|:|@)|\/|\?)*)?$/i.test(myVariable)) {
 			  {
 				//  jq( '#url-loading' ).show(  );
@@ -91,8 +96,8 @@ var xml_rpc_validator = {
 			}
 		},
 		check_credentials : function (  ) {
-			var user_login = jq('#user_login').val();
-			var user_pass = jq('#user_pass').val();
+			var user_login = jq('#xrv_user_login').val() || '';
+			var user_pass = jq('#xrv_user_pass').val() || '';
 			if ( user_pass.length > 0 && user_pass.trim() != "" &&  user_login.length > 0 && user_login.trim() != "")
 				return true;
 			else {
@@ -101,6 +106,10 @@ var xml_rpc_validator = {
 			}
 		},
 		start_ajax_calls : function( ) {
+			if ( ! jq('input:radio[name=single_site_xmlrpc_url]:checked').length ) {
+				alert('Please select the blog you want to test.');
+				return false;
+			}
 			jq('.running').removeClass('running').addClass('wait');
 			jq('.tick').removeClass('tick').addClass('wait');
 			jq('.cross').removeClass('cross').addClass('wait');
@@ -126,19 +135,23 @@ var xml_rpc_validator = {
 			
 			var call_obj = arrayAssoc[xml_rpc_validator.current_call_index];
 			jq('#'+call_obj['div_id']).removeClass('wait').addClass('running');
-			var url = jq('input:radio[name=single_site_xmlrpc_url]:checked').val();
+			var selected = jq('input:radio[name=single_site_xmlrpc_url]:checked');
+			var url = selected.val();
+			var endpoint_token = selected.attr('data-token');
 			
 			xml_rpc_validator.request = jq.ajax({
 				    type: "POST",
-				    url: XML_RPC_Setting.plugin_url,
+				    url: XML_RPC_Setting.ajax_url,
 				    timeout: 30000,
 				    data: {
-				    	xmlrpc_url: url,
+				        xmlrpc_url: url,
+				        endpoint_token: endpoint_token,
+				        site_url: jq( '#xrv_site_url').val(),
 				        method_name : call_obj['xmlrpc_call'],
 						action : 'ajax_calls',
 				        _ajax_nonce: XML_RPC_Setting.nonce,
-				        user_login: jq( '#user_login').val(),
-						user_pass: jq( '#user_pass').val(),
+				        user_login: jq( '#xrv_user_login').val(),
+						user_pass: jq( '#xrv_user_pass').val(),
 						user_agent: jq( '#user_agent').val(),
 						enable_401_auth: jq( '#enable_401_auth').val(),
 						HTTP_auth_user_login: jq( '#HTTP_auth_user_login').val(),

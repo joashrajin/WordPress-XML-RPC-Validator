@@ -1,4 +1,5 @@
 <?php
+defined( 'ABSPATH' ) || exit;
 
 class UserAgentInfo {
 
@@ -856,4 +857,3 @@ class UserAgentInfo {
 	}
 	
 }
-

@@ -1,137 +1,319 @@
 <?php
-if( !class_exists( 'WP_Http' ) )
-include_once( ABSPATH . WPINC. '/class-http.php' );
-
-if( !class_exists( 'UserAgentInfo' ) )
-require_once( 'UserAgentInfo.php' );
-
-include_once(ABSPATH . WPINC . '/class-IXR.php');
-
-//Remove the generator tag
-function rm_generator_filter() { return '<meta name="generator" content="Eritreo v0.1" />'; }
-add_filter('the_generator', 'rm_generator_filter');
-
-//Remove WLW and RSD Link
-remove_action('wp_head', 'wlwmanifest_link');
-remove_action('wp_head', 'rsd_link');
-
 /**
- * disable feed
+ * Shared code for the XML-RPC Validator.
+ *
+ * Loaded only while the validator page or its AJAX endpoint is being served
+ * (see xml-rpc-validator.php), so nothing here runs on the rest of the site.
+ *
+ * Because the validator is a public, anonymous tool, every outbound request goes
+ * through XML_RPC_Validator_HTTP (address checks, DNS pinning, size and time
+ * limits, loop marker) and every entry point is rate limited by
+ * XML_RPC_Validator_Limits.
  */
-function fb_disable_feed() {
-	wp_die( __('No feed available, please visit our <a href="'. get_bloginfo('url') .'">homepage</a>!') );
+
+defined( 'ABSPATH' ) || exit;
+
+if ( ! class_exists( 'UserAgentInfo' ) ) {
+	require_once __DIR__ . '/UserAgentInfo.php';
 }
-add_action('do_feed', 'fb_disable_feed', 1);
-add_action('do_feed_rdf', 'fb_disable_feed', 1);
-add_action('do_feed_rss', 'fb_disable_feed', 1);
-add_action('do_feed_rss2', 'fb_disable_feed', 1);
-add_action('do_feed_atom', 'fb_disable_feed', 1);
-remove_action( 'wp_head', 'feed_links_extra', 3 );
-remove_action( 'wp_head', 'feed_links', 2 );
-remove_action( 'wp_head', 'rsd_link' );
+require_once ABSPATH . WPINC . '/class-IXR.php';
 
-//Remove link rel='prev' and link rel='next' from Head
-remove_action( 'wp_head', 'adjacent_posts_rel_link_wp_head', 10, 0 );
+if ( ! defined( 'XMLRPC_VALIDATOR_USER_AGENT' ) ) {
+	define( 'XMLRPC_VALIDATOR_USER_AGENT', 'WordPress XML-RPC Client' );
+}
+if ( ! defined( 'XMLRPC_VALIDATOR_HTTP_TIMEOUT' ) ) {
+	define( 'XMLRPC_VALIDATOR_HTTP_TIMEOUT', 10 ); // seconds per outbound request
+}
+if ( ! defined( 'XMLRPC_VALIDATOR_TIME_BUDGET' ) ) {
+	define( 'XMLRPC_VALIDATOR_TIME_BUDGET', 45 ); // seconds of outbound work per incoming request
+}
+if ( ! defined( 'XMLRPC_VALIDATOR_MAX_RESPONSE_BYTES' ) ) {
+	define( 'XMLRPC_VALIDATOR_MAX_RESPONSE_BYTES', 2 * 1024 * 1024 );
+}
+if ( ! defined( 'XMLRPC_VALIDATOR_LOOP_HEADER' ) ) {
+	define( 'XMLRPC_VALIDATOR_LOOP_HEADER', 'X-XML-RPC-Validator' );
+}
 
-
-define("USER_AGENT", 'WordPress XML-RPC Client');
-define("REQUEST_HTTP_TIMEOUT", 30); //30 secs timeout for HTTP request
-define("REQUEST_MAX_RESPONSE_BYTES", 2 * 1024 * 1024); //2 MB cap on any downloaded/response body (SSRF/DoS hardening)
+/* ------------------------------------------------------------------------- *
+ * Small helpers
+ * ------------------------------------------------------------------------- */
 
 /**
- * Validate an outbound URL before the server fetches it.
- *
- * This is the single choke-point guard for every server-side request the
- * validator makes -- the initial site fetch, the guessed xmlrpc.php probe,
- * and (critically) the second-hop RSD / apiLink URLs that come from remote,
- * attacker-influenced content. It blocks non-HTTP(S) schemes and any host
- * that resolves to a loopback, private, link-local or otherwise reserved IP
- * range, including the cloud metadata address 169.254.169.254.
- *
- * Note: this pre-check plus the 'reject_unsafe_urls' request arg (which makes
- * WordPress re-validate at connect time) is defence in depth. A small
- * DNS-rebinding TOCTOU window remains between this resolution and the actual
- * socket connect; reject_unsafe_urls narrows it further.
- *
- * @param string $url
- * @return true|WP_Error true when the URL is safe to fetch, otherwise a WP_Error.
+ * Escape any string for HTML output. Unlike esc_html() it never blanks a string
+ * that contains invalid UTF-8 (it substitutes U+FFFD), so the log shows exactly
+ * what a misbehaving server sent.
  */
-function xml_rpc_validator_is_safe_url( $url ) {
-	$url   = trim( (string) $url );
-	$parts = wp_parse_url( $url );
+function xml_rpc_validator_esc( $text ) {
+	return htmlspecialchars( (string) $text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8', true );
+}
 
-	if ( empty( $parts ) || empty( $parts['scheme'] ) || empty( $parts['host'] ) ) {
-		return new WP_Error( 'unsafe_url', __( 'The URL is not a valid absolute http(s) URL.' ) );
-	}
+/** A POST parameter as an unslashed string ('' when missing or not a string). */
+function xml_rpc_validator_post( $key ) {
+	return ( isset( $_POST[ $key ] ) && is_string( $_POST[ $key ] ) ) ? wp_unslash( $_POST[ $key ] ) : '';
+}
 
-	$scheme = strtolower( $parts['scheme'] );
-	if ( 'http' !== $scheme && 'https' !== $scheme ) {
-		return new WP_Error( 'unsafe_url', __( 'Only http:// and https:// URLs are allowed.' ) );
-	}
+/** A GET parameter as an unslashed string ('' when missing or not a string). */
+function xml_rpc_validator_get( $key ) {
+	return ( isset( $_GET[ $key ] ) && is_string( $_GET[ $key ] ) ) ? wp_unslash( $_GET[ $key ] ) : '';
+}
 
-	$host = trim( $parts['host'], '[]' ); // strip IPv6 brackets, if any
+/** True when the current request was made by a validator (ours or another one). */
+function xml_rpc_validator_loop_detected() {
+	return ! empty( $_SERVER['HTTP_X_XML_RPC_VALIDATOR'] );
+}
 
-	// Resolve the host to every address it points at.
-	$ips = array();
-	if ( filter_var( $host, FILTER_VALIDATE_IP ) ) {
-		$ips[] = $host;
-	} else {
-		$records = @dns_get_record( $host, DNS_A | DNS_AAAA );
-		if ( is_array( $records ) ) {
-			foreach ( $records as $record ) {
-				if ( ! empty( $record['ip'] ) )   { $ips[] = $record['ip']; }
-				if ( ! empty( $record['ipv6'] ) ) { $ips[] = $record['ipv6']; }
-			}
-		}
-		$v4 = @gethostbynamel( $host );
-		if ( is_array( $v4 ) ) {
-			$ips = array_merge( $ips, $v4 );
-		}
-	}
-
-	if ( empty( $ips ) ) {
-		return new WP_Error( 'unsafe_url', __( 'The host could not be resolved.' ) );
-	}
-
-	// Extra IPv4 ranges that filter_var's flags do not cover.
-	$extra_blocked_v4 = array(
-		'100.64.0.0/10', // RFC 6598 carrier-grade NAT
-		'198.18.0.0/15', // RFC 2544 benchmarking
-		'192.0.0.0/24',  // RFC 6890 IETF protocol assignments
+/** The only XML-RPC calls the deep test may make. */
+function xml_rpc_validator_deep_test_methods() {
+	return array(
+		'check_wp_version',
+		'wp.getOptions',
+		'wp.getPostFormats',
+		'wp.getCategories',
+		'wp.getTags',
+		'wp.getPostStatusList',
+		'wp.getComments',
+		'wp.getPageList',
+		'metaWeblog.newMediaObject',
 	);
+}
 
-	foreach ( $ips as $ip ) {
-		// Reject private (10/8, 172.16/12, 192.168/16, fc00::/7, fe80::/10)
-		// and reserved (loopback, link-local 169.254/16, 0.0.0.0/8, multicast) ranges.
-		if ( ! filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
-			return new WP_Error( 'unsafe_url', __( 'For security reasons, requests to internal or reserved network addresses are not allowed.' ) );
-		}
-		if ( filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 ) ) {
-			$ip_long = ip2long( $ip );
-			foreach ( $extra_blocked_v4 as $cidr ) {
-				list( $subnet, $bits ) = explode( '/', $cidr );
-				$mask = -1 << ( 32 - (int) $bits );
-				if ( ( $ip_long & $mask ) === ( ip2long( $subnet ) & $mask ) ) {
-					return new WP_Error( 'unsafe_url', __( 'For security reasons, requests to internal or reserved network addresses are not allowed.' ) );
-				}
+/**
+ * Read one response header as a string. Repeated headers come back from
+ * WordPress as arrays; the last value wins.
+ */
+function xml_rpc_validator_header_value( $response, $name ) {
+	if ( ! is_array( $response ) || ! isset( $response['headers'] ) ) {
+		return '';
+	}
+	$headers = $response['headers'];
+	$value   = '';
+	if ( $headers instanceof ArrayAccess ) {
+		$value = isset( $headers[ $name ] ) ? $headers[ $name ] : '';
+	} elseif ( is_array( $headers ) ) {
+		$lower = array_change_key_case( $headers, CASE_LOWER );
+		$key   = strtolower( $name );
+		$value = isset( $lower[ $key ] ) ? $lower[ $key ] : '';
+	}
+	if ( is_array( $value ) ) {
+		$value = end( $value );
+	}
+	return is_scalar( $value ) ? (string) $value : '';
+}
+
+/** Format request or response headers for the log, never showing credentials. */
+function xml_rpc_validator_format_headers( $headers ) {
+	$lines = array();
+	if ( is_array( $headers ) || $headers instanceof Traversable ) {
+		foreach ( $headers as $name => $value ) {
+			if ( is_array( $value ) ) {
+				$value = implode( ', ', array_map( 'strval', array_filter( $value, 'is_scalar' ) ) );
 			}
+			if ( 'authorization' === strtolower( (string) $name ) ) {
+				$value = '[REDACTED]';
+			}
+			$lines[] = $name . ': ' . ( is_scalar( $value ) ? $value : '' );
 		}
 	}
+	return implode( "\n", $lines );
+}
 
+/* ------------------------------------------------------------------------- *
+ * Outbound address checks
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Host names an administrator explicitly allows to resolve to private or
+ * reserved addresses (for example an intranet site). Empty by default.
+ */
+function xml_rpc_validator_allowed_internal_hosts() {
+	$hosts = apply_filters( 'xml_rpc_validator_allowed_internal_hosts', array() );
+	$out   = array();
+	foreach ( (array) $hosts as $host ) {
+		if ( is_string( $host ) && '' !== $host ) {
+			$out[] = strtolower( rtrim( trim( $host, '[]' ), '.' ) );
+		}
+	}
+	return $out;
+}
+
+/** True when $ip is a public unicast address (IPv4 or IPv6). */
+function xml_rpc_validator_ip_is_public( $ip ) {
+	if ( ! filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
+		return false;
+	}
+	if ( filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 ) ) {
+		$extra_blocked = array(
+			'100.64.0.0/10', // carrier-grade NAT (RFC 6598)
+			'198.18.0.0/15', // benchmarking (RFC 2544)
+			'192.0.0.0/24',  // IETF protocol assignments (RFC 6890)
+		);
+		$long = ip2long( $ip );
+		foreach ( $extra_blocked as $cidr ) {
+			list( $subnet, $bits ) = explode( '/', $cidr );
+			$mask = -1 << ( 32 - (int) $bits );
+			if ( ( $long & $mask ) === ( ip2long( $subnet ) & $mask ) ) {
+				return false;
+			}
+		}
+		return true;
+	}
+	// IPv6 forms that carry an IPv4 address or tunnel elsewhere.
+	$bin = inet_pton( $ip );
+	if ( false === $bin || 16 !== strlen( $bin ) ) {
+		return false;
+	}
+	$hex = bin2hex( $bin );
+	if ( 0 === strpos( $hex, '00000000000000000000ffff' ) ) { // IPv4-mapped ::ffff:a.b.c.d
+		return xml_rpc_validator_ip_is_public( inet_ntop( substr( $bin, 12 ) ) );
+	}
+	if ( 0 === strpos( $hex, '000000000000000000000000' ) ) { // IPv4-compatible ::a.b.c.d (deprecated)
+		return false;
+	}
+	if ( 0 === strpos( $hex, '0064ff9b' ) ) { // NAT64 64:ff9b::/96
+		return xml_rpc_validator_ip_is_public( inet_ntop( substr( $bin, 12 ) ) );
+	}
+	if ( 0 === strpos( $hex, '2002' ) ) { // 6to4 2002:aabb:ccdd::/48
+		return xml_rpc_validator_ip_is_public( inet_ntop( substr( $bin, 2, 4 ) ) );
+	}
+	if ( 0 === strpos( $hex, '20010000' ) ) { // Teredo 2001::/32
+		return false;
+	}
 	return true;
 }
 
 /**
- * Resolve a (possibly relative) redirect Location against a base URL.
+ * Parse $url, resolve its host and check every address it resolves to.
  *
- * Prefers WordPress core's WP_Http::make_absolute_url() when available, but
- * falls back to a self-contained resolver so relative redirects are handled
- * even on WordPress installs (3.0-3.3) that predate that helper -- otherwise a
- * relative Location would stay relative and be rejected by the safe-URL check.
- *
- * @param string $maybe_relative The Location header value.
- * @param string $base_url       The URL the redirect was received from.
- * @return string An absolute URL (or the input unchanged if it can't be resolved).
+ * @return array|WP_Error array( scheme, host, port, ip, ips ) or an error. The
+ *                        returned ip is the address the request is pinned to.
+ */
+function xml_rpc_validator_resolve_url( $url ) {
+	$url   = trim( (string) $url );
+	$parts = wp_parse_url( $url );
+
+	if ( empty( $parts['scheme'] ) || empty( $parts['host'] ) ) {
+		return new WP_Error( 'unsafe_url', __( 'The URL is not a valid absolute http(s) URL.' ) );
+	}
+	$scheme = strtolower( $parts['scheme'] );
+	if ( 'http' !== $scheme && 'https' !== $scheme ) {
+		return new WP_Error( 'unsafe_url', __( 'Only http:// and https:// URLs are allowed.' ) );
+	}
+	if ( isset( $parts['user'] ) || isset( $parts['pass'] ) ) {
+		return new WP_Error( 'unsafe_url', __( 'URLs that contain a username or password are not allowed.' ) );
+	}
+
+	$raw_host = trim( $parts['host'], '[]' );
+	// What is checked must be exactly what curl connects to. Requests and curl
+	// rewrite percent-escapes and non-ASCII host names before connecting, so
+	// refuse the former and convert the latter to punycode up front.
+	if ( false !== strpos( $raw_host, '%' ) ) {
+		return new WP_Error( 'unsafe_url', __( 'The host name contains characters that are not allowed.' ) );
+	}
+	$host = strtolower( $raw_host );
+	if ( preg_match( '/[^\x21-\x7e]/', $host ) ) {
+		$ascii = xml_rpc_validator_idn_to_ascii( $host );
+		if ( ! is_string( $ascii ) || '' === $ascii ) {
+			return new WP_Error( 'unsafe_url', __( 'Please enter an international domain name in its xn-- (punycode) form.' ) );
+		}
+		$url  = preg_replace( '#^(https?://)' . preg_quote( $parts['host'], '#' ) . '#i', '${1}' . $ascii, $url, 1 );
+		$host = strtolower( $ascii );
+	}
+	$host_plain = rtrim( $host, '.' );
+	$is_ip      = (bool) filter_var( $host_plain, FILTER_VALIDATE_IP );
+	if ( ! $is_ip ) {
+		if ( ! preg_match( '/^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/', $host_plain ) ) {
+			return new WP_Error( 'unsafe_url', __( 'The host name contains characters that are not allowed.' ) );
+		}
+		// Hex, octal, decimal and short forms that resolvers read as IP addresses.
+		if ( preg_match( '/^(0x[0-9a-f]*|[0-9]+)(\.(0x[0-9a-f]*|[0-9]+)){0,3}$/', $host_plain ) ) {
+			return new WP_Error( 'unsafe_url', __( 'Please write IP addresses in the usual dotted form, for example 203.0.113.10.' ) );
+		}
+	}
+	$port = isset( $parts['port'] ) ? (int) $parts['port'] : ( 'https' === $scheme ? 443 : 80 );
+	if ( isset( $parts['port'] ) ) {
+		$allowed_ports = apply_filters( 'http_allowed_safe_ports', array( 80, 443, 8080 ), $host_plain, $url );
+		if ( is_array( $allowed_ports ) && ! in_array( $port, array_map( 'intval', $allowed_ports ), true ) ) {
+			/* translators: %s: comma-separated port numbers. */
+			return new WP_Error( 'unsafe_url', sprintf( __( 'Only these ports can be checked: %s.' ), implode( ', ', array_map( 'intval', $allowed_ports ) ) ) );
+		}
+	}
+	// One message for every refusal, so error text cannot be used to map which
+	// internal names resolve on this server.
+	$refused = new WP_Error( 'unsafe_url', __( 'This address cannot be checked: it could not be resolved, or it points to a private or reserved network address.' ) );
+
+	$ips = array();
+	if ( $is_ip ) {
+		$ips[] = $host_plain;
+	} else {
+		// PHP's resolver functions cannot be given a timeout: each lookup can block
+		// for as long as the system resolver allows (resolv.conf "timeout" x
+		// "attempts" x name servers). So look up only while the run has time left,
+		// and do a second lookup (hosts file, other resolvers) only when DNS gave
+		// nothing. The connection is pinned to the address checked here, so
+		// addresses from other sources cannot be used behind our back.
+		if ( XML_RPC_Validator_HTTP::remaining() < 1 ) {
+			return new WP_Error( 'time_budget_exceeded', __( 'The check took too long and was stopped. The site may be slow or unreachable.' ) );
+		}
+		$records = @dns_get_record( $host_plain, DNS_A | DNS_AAAA ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
+		if ( is_array( $records ) ) {
+			foreach ( $records as $record ) {
+				if ( ! empty( $record['ip'] ) ) {
+					$ips[] = $record['ip'];
+				}
+				if ( ! empty( $record['ipv6'] ) ) {
+					$ips[] = $record['ipv6'];
+				}
+			}
+		}
+		if ( empty( $ips ) && XML_RPC_Validator_HTTP::remaining() >= 1 ) {
+			$v4 = @gethostbynamel( $host_plain ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
+			if ( is_array( $v4 ) ) {
+				$ips = $v4;
+			}
+		}
+	}
+	$ips = array_values( array_unique( $ips ) );
+	if ( empty( $ips ) ) {
+		return $refused;
+	}
+
+	if ( ! in_array( $host_plain, xml_rpc_validator_allowed_internal_hosts(), true ) ) {
+		foreach ( $ips as $ip ) {
+			if ( ! xml_rpc_validator_ip_is_public( $ip ) ) {
+				return $refused;
+			}
+		}
+	}
+
+	// Prefer an IPv4 address for pinning; it is the most widely routable.
+	$pin = $ips[0];
+	foreach ( $ips as $ip ) {
+		if ( filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 ) ) {
+			$pin = $ip;
+			break;
+		}
+	}
+
+	return array(
+		'url'    => $url, // same URL, with an IDN host converted to punycode
+		'scheme' => $scheme,
+		'host'   => $host,
+		'port'   => $port,
+		'ip'     => $pin,
+		'ips'    => $ips,
+	);
+}
+
+/**
+ * Backwards-compatible check: true when the URL may be fetched, else WP_Error.
+ */
+function xml_rpc_validator_is_safe_url( $url ) {
+	$target = xml_rpc_validator_resolve_url( $url );
+	return is_wp_error( $target ) ? $target : true;
+}
+
+/**
+ * Resolve a (possibly relative) URL found in a response against the URL it came from.
  */
 function xml_rpc_validator_make_absolute_url( $maybe_relative, $base_url ) {
 	$maybe_relative = trim( (string) $maybe_relative );
@@ -139,717 +321,1282 @@ function xml_rpc_validator_make_absolute_url( $maybe_relative, $base_url ) {
 	if ( method_exists( 'WP_Http', 'make_absolute_url' ) ) {
 		return WP_Http::make_absolute_url( $maybe_relative, $base_url );
 	}
-
 	if ( '' === $maybe_relative ) {
 		return $base_url;
 	}
-	// Already absolute (has a scheme).
 	if ( preg_match( '#^[a-z][a-z0-9+.\-]*://#i', $maybe_relative ) ) {
 		return $maybe_relative;
 	}
-
 	$base = wp_parse_url( $base_url );
 	if ( empty( $base['scheme'] ) || empty( $base['host'] ) ) {
-		return $maybe_relative; // can't resolve; the caller's safe-url check will reject it
+		return $maybe_relative;
 	}
 	$authority = $base['scheme'] . '://' . $base['host'] . ( isset( $base['port'] ) ? ':' . $base['port'] : '' );
-
-	// Scheme-relative: //host/path
 	if ( 0 === strpos( $maybe_relative, '//' ) ) {
 		return $base['scheme'] . ':' . $maybe_relative;
 	}
-	// Root-relative: /path
 	if ( 0 === strpos( $maybe_relative, '/' ) ) {
 		return $authority . $maybe_relative;
 	}
-	// Relative path: resolve against the base path's directory.
 	$base_path = isset( $base['path'] ) ? $base['path'] : '/';
 	$slash     = strrpos( $base_path, '/' );
 	$dir       = ( false === $slash ) ? '/' : substr( $base_path, 0, $slash + 1 );
 	return $authority . $dir . $maybe_relative;
 }
 
-//creates the instances of common classes used later
-$ua_info = new UserAgentInfo();
-$xml_rpc_validator_utils = new xml_rpc_validator_utils();
+/**
+ * True when $url belongs to the same site as $origin: the same host (ignoring a
+ * leading "www."), or one is a subdomain of the other, and the connection is not
+ * downgraded from https to http. Used to decide where HTTP Basic credentials go.
+ */
+function xml_rpc_validator_same_site( $origin, $url ) {
+	$a = wp_parse_url( (string) $origin );
+	$b = wp_parse_url( (string) $url );
+	if ( empty( $a['host'] ) || empty( $b['host'] ) ) {
+		return false;
+	}
+	$scheme_a = isset( $a['scheme'] ) ? strtolower( $a['scheme'] ) : '';
+	$scheme_b = isset( $b['scheme'] ) ? strtolower( $b['scheme'] ) : '';
+	if ( 'https' === $scheme_a && 'https' !== $scheme_b ) {
+		return false;
+	}
+	$host_a = strtolower( rtrim( trim( $a['host'], '[]' ), '.' ) );
+	$host_b = strtolower( rtrim( trim( $b['host'], '[]' ), '.' ) );
+	if ( $host_a === $host_b ) {
+		return true;
+	}
+	// "www.example.com" and "example.com" are one site. The apex of a www host
+	// is the party that controls it (for "www.github.io" that is github.io's
+	// operator), never an unrelated tenant, and "www.com" does not trust "com".
+	if ( 'www.' . $host_b === $host_a && false !== strpos( $host_b, '.' ) ) {
+		return true;
+	}
+	// Otherwise only subdomains of the host exactly as entered. "www." is not
+	// removed first: "www.github.io" must not trust "attacker.github.io".
+	if ( filter_var( $host_a, FILTER_VALIDATE_IP ) ) {
+		return false;
+	}
+	$suffix = '.' . $host_a;
+	return strlen( $host_b ) > strlen( $suffix ) && substr( $host_b, -strlen( $suffix ) ) === $suffix;
+}
 
-$xml_rpc_validator_errors = $xml_rpc_validator_utils->xml_rpc_validator_errors; //TODO change this
+/**
+ * Convert an international host name to punycode the way browsers and
+ * registries do (UTS #46 non-transitional: "faß.de" stays xn--fa-hia.de and is
+ * not turned into the different domain "fass.de"). False when that is not
+ * possible here (no intl extension) or the name is invalid.
+ */
+function xml_rpc_validator_idn_to_ascii( $host ) {
+	if ( ! function_exists( 'idn_to_ascii' ) || ! defined( 'INTL_IDNA_VARIANT_UTS46' ) || ! defined( 'IDNA_NONTRANSITIONAL_TO_ASCII' ) ) {
+		return false;
+	}
+	$flags = IDNA_NONTRANSITIONAL_TO_ASCII | IDNA_USE_STD3_RULES | IDNA_CHECK_BIDI | IDNA_CHECK_CONTEXTJ;
+	$ascii = idn_to_ascii( (string) $host, $flags, INTL_IDNA_VARIANT_UTS46 );
+	return is_string( $ascii ) && '' !== $ascii ? strtolower( $ascii ) : false;
+}
 
+/**
+ * True for character encodings in which every ASCII byte means that ASCII
+ * character and no state changes its meaning, so a byte search for
+ * "<!DOCTYPE" sees what the XML parser will see. Stateful (ISO-2022-*, HZ,
+ * UTF-7), 16/32-bit and EBCDIC encodings are refused.
+ */
+function xml_rpc_validator_encoding_is_ascii_compatible( $name ) {
+	$name = strtolower( trim( (string) $name ) );
+	return (bool) preg_match(
+		'/^(utf-?8|(us-)?ascii|iso[-_]?8859-(1[0-6]?|[2-9])|latin-?([1-9]|10)|(windows|cp)-?125[0-8]|windows-874|tis-?620|koi8-[ru]|shift[-_]jis|sjis|cp932|windows-31j|euc-(jp|kr|cn)|gb2312|gbk|gb18030|big5)$/',
+		$name
+	);
+}
+
+/**
+ * True when an XML body can be parsed without a DTD sneaking past the checks.
+ * Refuses: anything before the first "<" (other than one UTF-8 byte-order
+ * mark), control characters XML does not allow (this includes NUL, so UTF-16
+ * and UTF-32, and the escape and shift bytes of stateful encodings), and any
+ * DTD. With $check_encoding, also refuses a declared encoding that is not
+ * ASCII-compatible (see above).
+ */
+function xml_rpc_validator_xml_is_plain( $body, $check_encoding = true ) {
+	$body = (string) $body;
+	if ( 0 === strpos( $body, "\xEF\xBB\xBF" ) ) {
+		$body = (string) substr( $body, 3 );
+	}
+	if ( '' === $body || '<' !== $body[0] || preg_match( '/[\x00-\x08\x0B\x0C\x0E-\x1F]/', $body ) ) {
+		return false;
+	}
+	if ( $check_encoding && preg_match( '/^<\?xml[^>]*\bencoding\s*=\s*["\']([^"\']*)["\']/i', $body, $m ) && ! xml_rpc_validator_encoding_is_ascii_compatible( $m[1] ) ) {
+		return false;
+	}
+	return ! preg_match( '/<!\s*(DOCTYPE|ENTITY)/i', $body );
+}
+
+/* ------------------------------------------------------------------------- *
+ * Endpoint tokens: the AJAX deep test and step 2 only accept XML-RPC URLs that
+ * this server produced earlier in the same flow.
+ * ------------------------------------------------------------------------- */
+
+function xml_rpc_validator_endpoint_token( $url, $bucket = null ) {
+	if ( null === $bucket ) {
+		$bucket = (int) floor( time() / HOUR_IN_SECONDS );
+	}
+	return hash_hmac( 'sha256', 'xml-rpc-validator-endpoint|' . $bucket . '|' . (string) $url, wp_salt( 'nonce' ) );
+}
+
+function xml_rpc_validator_endpoint_token_valid( $url, $token ) {
+	if ( ! is_string( $token ) || '' === $token || '' === (string) $url ) {
+		return false;
+	}
+	$now = (int) floor( time() / HOUR_IN_SECONDS );
+	foreach ( array( $now, $now - 1 ) as $bucket ) {
+		if ( hash_equals( xml_rpc_validator_endpoint_token( $url, $bucket ), $token ) ) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* ------------------------------------------------------------------------- *
+ * Outbound HTTP
+ * ------------------------------------------------------------------------- */
+
+final class XML_RPC_Validator_HTTP {
+
+	private static $started    = null;
+	private static $pin        = null;
+	private static $allow_host = null;
+	private static $curl_used  = false;
+	private static $direct     = true;
+	private static $handle     = null;
+	private static $deadline   = 0.0;
+	private static $enforced   = array();
+
+	/** Start the time budget for this incoming request (idempotent). */
+	public static function start_run() {
+		if ( null === self::$started ) {
+			self::$started = microtime( true );
+		}
+	}
+
+	/** Seconds of outbound work allowed per incoming request. */
+	public static function budget() {
+		return max( 1.0, (float) apply_filters( 'xml_rpc_validator_time_budget', XMLRPC_VALIDATOR_TIME_BUDGET ) );
+	}
+
+	public static function remaining() {
+		self::start_run();
+		return self::budget() - ( microtime( true ) - self::$started );
+	}
+
+	/**
+	 * Make one outbound request. Never follows redirects itself (callers that
+	 * want redirects re-check every hop), connects only to the address that was
+	 * checked, caps size and time, and marks the request so another validator
+	 * receiving it refuses to run.
+	 *
+	 * @return array|WP_Error WP_Http response or error.
+	 */
+	public static function request( $url, $args = array() ) {
+		$too_long = new WP_Error( 'time_budget_exceeded', __( 'The check took too long and was stopped. The site may be slow or unreachable.' ) );
+		if ( self::remaining() < 1 ) {
+			return $too_long;
+		}
+		// Without curl the connection cannot be pinned to the checked address.
+		if ( ! function_exists( 'curl_init' ) || ! function_exists( 'curl_exec' ) || ! function_exists( 'curl_version' ) || ! defined( 'CURLOPT_RESOLVE' ) || ! self::curl_transport_class() ) {
+			return new WP_Error( 'transport_unavailable', __( 'This server cannot run the validator safely: the PHP curl extension is required.' ) );
+		}
+
+		$target = xml_rpc_validator_resolve_url( $url );
+		if ( is_wp_error( $target ) ) {
+			return $target;
+		}
+		$url = $target['url'];
+
+		// Requests would quietly switch to another transport (no pinning) when curl
+		// cannot do TLS; the transport is forced to curl below, so refuse up front.
+		$curl_info = curl_version();
+		if ( 'https' === $target['scheme'] && ! ( is_array( $curl_info ) && defined( 'CURL_VERSION_SSL' ) && ( $curl_info['features'] & CURL_VERSION_SSL ) ) ) {
+			return new WP_Error( 'tls_unavailable', __( 'This server cannot check HTTPS sites: its PHP curl extension has no TLS support.' ) );
+		}
+
+		// Through a proxy the proxy resolves the name, so the check would not hold.
+		$use_proxy = false;
+		if ( class_exists( 'WP_HTTP_Proxy' ) ) {
+			$proxy     = new WP_HTTP_Proxy();
+			$use_proxy = $proxy->is_enabled() && $proxy->send_through_proxy( $url );
+		}
+		if ( $use_proxy && ! apply_filters( 'xml_rpc_validator_allow_proxy', false ) ) {
+			return new WP_Error( 'proxy_in_use', __( 'This server sends outbound requests through a proxy, so the validator cannot check sites safely.' ) );
+		}
+
+		$remaining = self::remaining(); // DNS time above counts against the budget
+		if ( $remaining < 1 ) {
+			return $too_long;
+		}
+		$timeout        = max( 1.0, min( (float) apply_filters( 'xml_rpc_validator_request_timeout', XMLRPC_VALIDATOR_HTTP_TIMEOUT ), $remaining ) );
+		self::$deadline = microtime( true ) + $timeout;
+
+		$args            = is_array( $args ) ? $args : array();
+		$args['headers'] = isset( $args['headers'] ) && is_array( $args['headers'] ) ? $args['headers'] : array();
+		$args['headers'][ XMLRPC_VALIDATOR_LOOP_HEADER ] = '1';
+		self::$enforced = array(
+			'timeout'             => $timeout,
+			'redirection'         => 0,
+			'reject_unsafe_urls'  => true,
+			'limit_response_size' => XMLRPC_VALIDATOR_MAX_RESPONSE_BYTES,
+			'stream'              => false,
+			'filename'            => null,
+		);
+		$args = array_merge( $args, self::$enforced );
+
+		$host_plain       = rtrim( $target['host'], '.' );
+		self::$direct     = ! $use_proxy;
+		self::$pin        = ( $use_proxy || filter_var( $host_plain, FILTER_VALIDATE_IP ) ) ? null : $target;
+		self::$allow_host = in_array( $host_plain, xml_rpc_validator_allowed_internal_hosts(), true ) ? $host_plain : null;
+		self::$curl_used  = false;
+		self::$handle     = null;
+
+		add_filter( 'http_request_args', array( __CLASS__, 'enforce_args' ), PHP_INT_MAX, 1 );
+		add_action( 'requests-requests.before_request', array( __CLASS__, 'on_before_request' ), PHP_INT_MAX, 5 );
+		add_action( 'http_api_curl', array( __CLASS__, 'on_curl' ), PHP_INT_MAX, 1 );
+		add_action( 'requests-curl.after_send', array( __CLASS__, 'on_after_send' ), 10, 0 );
+		add_action( 'requests-requests.before_parse', array( __CLASS__, 'on_before_parse' ), 10, 1 );
+		add_filter( 'http_request_host_is_external', array( __CLASS__, 'on_host_is_external' ), 10, 2 );
+		try {
+			$http     = new WP_Http();
+			$response = $http->request( $url, $args );
+		} catch ( Throwable $e ) {
+			$response = new WP_Error( 'http_request_failed', $e->getMessage() );
+		} finally {
+			remove_filter( 'http_request_args', array( __CLASS__, 'enforce_args' ), PHP_INT_MAX );
+			remove_action( 'requests-requests.before_request', array( __CLASS__, 'on_before_request' ), PHP_INT_MAX );
+			remove_action( 'http_api_curl', array( __CLASS__, 'on_curl' ), PHP_INT_MAX );
+			remove_action( 'requests-curl.after_send', array( __CLASS__, 'on_after_send' ), 10 );
+			remove_action( 'requests-requests.before_parse', array( __CLASS__, 'on_before_parse' ), 10 );
+			remove_filter( 'http_request_host_is_external', array( __CLASS__, 'on_host_is_external' ), 10 );
+			self::$pin        = null;
+			self::$direct     = true;
+			self::$allow_host = null;
+			self::$handle     = null;
+		}
+
+		if ( ! is_wp_error( $response ) && ! self::$curl_used ) {
+			return new WP_Error( 'transport_unavailable', __( 'This server cannot run the validator safely: the request did not go through curl.' ) );
+		}
+		return $response;
+	}
+
+	/** The Requests curl transport class for this WordPress version, or '' if none. */
+	private static function curl_transport_class() {
+		foreach ( array( 'WpOrg\\Requests\\Transport\\Curl', 'Requests_Transport_cURL' ) as $class ) {
+			if ( class_exists( $class ) ) {
+				return $class;
+			}
+		}
+		return '';
+	}
+
+	/**
+	 * Use the curl transport, whatever Requests would pick: other transports
+	 * resolve the host themselves, so the connection could not be pinned.
+	 */
+	public static function on_before_request( $url, $headers, $data, $type, &$options ) {
+		if ( ! is_array( $options ) ) {
+			return;
+		}
+		// Match the running library: another plugin may load the other Requests major version.
+		$v2    = isset( $options['hooks'] ) && $options['hooks'] instanceof \WpOrg\Requests\HookManager;
+		$class = $v2 ? 'WpOrg\\Requests\\Transport\\Curl' : 'Requests_Transport_cURL';
+		if ( class_exists( $class ) ) {
+			$options['transport'] = $class;
+		}
+	}
+
+	/** Re-apply the safety arguments after every other http_request_args filter. */
+	public static function enforce_args( $args ) {
+		$args = is_array( $args ) ? array_merge( $args, self::$enforced ) : self::$enforced;
+		if ( ! isset( $args['headers'] ) || ! is_array( $args['headers'] ) ) {
+			$args['headers'] = array();
+		}
+		$args['headers'][ XMLRPC_VALIDATOR_LOOP_HEADER ] = '1';
+		return $args;
+	}
+
+	/** Connect only to the checked address, only over HTTP(S), never via an environment proxy. */
+	public static function on_curl( $handle ) {
+		self::$curl_used = true;
+		self::$handle    = $handle;
+		if ( defined( 'CURLOPT_PROTOCOLS' ) && defined( 'CURLPROTO_HTTP' ) && defined( 'CURLPROTO_HTTPS' ) ) {
+			curl_setopt( $handle, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS );
+		}
+		if ( self::$direct ) {
+			curl_setopt( $handle, CURLOPT_PROXY, '' ); // ignore http_proxy, ALL_PROXY & co. from the environment
+		}
+		if ( self::$pin ) {
+			$ip = self::$pin['ip'];
+			if ( false !== strpos( $ip, ':' ) ) {
+				$ip = '[' . $ip . ']';
+			}
+			curl_setopt( $handle, CURLOPT_RESOLVE, array( self::$pin['host'] . ':' . self::$pin['port'] . ':' . $ip ) );
+			if ( defined( 'CURLOPT_CONNECT_TO' ) ) {
+				// Whatever host string curl ends up with, connect to the checked address.
+				curl_setopt( $handle, CURLOPT_CONNECT_TO, array( '::' . $ip . ':' . self::$pin['port'] ) );
+			}
+		}
+	}
+
+	/** curl may retry once inside the transport: give the retry only what is left. */
+	public static function on_after_send() {
+		if ( ! self::$handle ) {
+			return;
+		}
+		$left_ms = max( 1, (int) ( ( self::$deadline - microtime( true ) ) * 1000 ) );
+		curl_setopt( self::$handle, CURLOPT_TIMEOUT_MS, $left_ms );
+		curl_setopt( self::$handle, CURLOPT_CONNECTTIMEOUT_MS, $left_ms );
+	}
+
+	/**
+	 * curl has already removed one layer of Content-Encoding (within the size
+	 * cap). Drop the header so Requests does not decompress a second, unbounded
+	 * layer. The header block is read exactly as Requests::parse_response() reads
+	 * it (bare LF line breaks and folded lines included).
+	 */
+	public static function on_before_parse( &$raw ) {
+		if ( ! self::$curl_used || ! is_string( $raw ) ) {
+			return;
+		}
+		$pos = strpos( $raw, "\r\n\r\n" );
+		if ( false === $pos ) {
+			return;
+		}
+		$head = str_replace( "\r\n", "\n", substr( $raw, 0, $pos ) );
+		$head = preg_replace( '/\n[ \t]/', ' ', $head );
+		$kept = array();
+		foreach ( explode( "\n", $head ) as $line ) {
+			$colon = strpos( $line, ':' );
+			if ( false !== $colon && 'content-encoding' === strtolower( trim( substr( $line, 0, $colon ) ) ) ) {
+				continue;
+			}
+			$kept[] = $line;
+		}
+		$raw = implode( "\r\n", $kept ) . "\r\n\r\n" . substr( $raw, $pos + 4 );
+	}
+
+	/** Let WordPress's own unsafe-URL check accept an admin-allowed internal host. */
+	public static function on_host_is_external( $external, $host ) {
+		if ( self::$allow_host && strtolower( rtrim( (string) $host, '.' ) ) === self::$allow_host ) {
+			return true;
+		}
+		return $external;
+	}
+}
+
+/* ------------------------------------------------------------------------- *
+ * Rate limits and concurrency (public-mode abuse controls)
+ * ------------------------------------------------------------------------- */
+
+final class XML_RPC_Validator_Limits {
+
+	private static $held = array();
+	private static $shutdown_registered = false;
+
+	/**
+	 * The visitor's IP. Behind a reverse proxy or CDN every visitor shares the
+	 * proxy's address; use the xml_rpc_validator_client_ip filter to return the
+	 * real client IP from a header your proxy sets and that clients cannot spoof.
+	 */
+	public static function client_ip() {
+		$ip = isset( $_SERVER['REMOTE_ADDR'] ) ? (string) $_SERVER['REMOTE_ADDR'] : '';
+		return (string) apply_filters( 'xml_rpc_validator_client_ip', $ip );
+	}
+
+	/**
+	 * Rate-limit identity for the visitor: the IPv4 address, or the /64 prefix
+	 * for IPv6 (one end user normally controls a whole /64).
+	 */
+	public static function client_key() {
+		$ip  = self::client_ip();
+		$bin = filter_var( $ip, FILTER_VALIDATE_IP ) ? inet_pton( $ip ) : false;
+		if ( false === $bin || 16 !== strlen( $bin ) ) {
+			return $ip;
+		}
+		if ( 0 === strpos( bin2hex( $bin ), '00000000000000000000ffff' ) ) {
+			return inet_ntop( substr( $bin, 12 ) ); // IPv4-mapped: count the IPv4 address
+		}
+		return inet_ntop( substr( $bin, 0, 8 ) . str_repeat( "\0", 8 ) ) . '/64';
+	}
+
+	/** Rate-limit identity for a target site: its host, lower-case, without "www." or a trailing dot. */
+	public static function target_key( $url ) {
+		$host = strtolower( trim( (string) wp_parse_url( (string) $url, PHP_URL_HOST ), '[]' ) );
+		// Spell the host the way it is connected to: punycode for international
+		// names ("ｅｘａｍｐｌｅ。com" is example.com), one form per IP address.
+		if ( preg_match( '/[^\x21-\x7e]/', $host ) ) {
+			$ascii = xml_rpc_validator_idn_to_ascii( $host );
+			if ( false !== $ascii ) {
+				$host = $ascii;
+			}
+		}
+		$host = rtrim( $host, '.' );
+		$bin  = filter_var( $host, FILTER_VALIDATE_IP ) ? inet_pton( $host ) : false;
+		if ( false !== $bin ) {
+			$host = ( 16 === strlen( $bin ) && 0 === strpos( bin2hex( $bin ), '00000000000000000000ffff' ) ) ? inet_ntop( substr( $bin, 12 ) ) : inet_ntop( $bin );
+		}
+		return preg_replace( '/^www\./', '', $host );
+	}
+
+	public static function settings() {
+		$defaults = array(
+			'check_max'     => 10,   // step-1 checks per visitor IP ...
+			'check_window'  => 600,  // ... per 10 minutes
+			'login_max'     => 60,   // credentialed calls (step 2 + each deep-test call) per visitor IP ...
+			'login_window'  => 600,  // ... per 10 minutes
+			'target_max'    => 120,  // credentialed calls to one target host, from all visitors ...
+			'target_window' => 3600, // ... per hour
+			'global_max'    => 1200, // all checks and credentialed calls site-wide ...
+			'global_window' => 600,  // ... per 10 minutes (bounds total relay volume and counter rows)
+			'concurrency'   => 4,    // validations running at the same time, site-wide (0 = no limit)
+			'slot_ttl'      => (int) ceil( XML_RPC_Validator_HTTP::budget() ) + 120, // + a DNS lookup stalled at the system resolver's limit
+		);
+		$settings = apply_filters( 'xml_rpc_validator_rate_limits', $defaults );
+		return wp_parse_args( is_array( $settings ) ? $settings : array(), $defaults );
+	}
+
+	/**
+	 * Count one use of $bucket ('check', 'login' or 'target') for $key.
+	 * A max of 0 or less disables that limit.
+	 *
+	 * @return true|WP_Error
+	 */
+	/** Limit, window and the current window's counter name for a bucket and key (null when the limit is off). */
+	private static function counter( $bucket, $key ) {
+		$s      = self::settings();
+		$max    = isset( $s[ $bucket . '_max' ] ) ? (int) $s[ $bucket . '_max' ] : 0;
+		$window = max( 1, isset( $s[ $bucket . '_window' ] ) ? (int) $s[ $bucket . '_window' ] : 600 );
+		if ( $max <= 0 ) {
+			return null;
+		}
+		$hash = md5( $bucket . '|' . strtolower( (string) $key ) );
+		// Fixed windows; each key gets its own offset so boundaries are spread out.
+		$offset = hexdec( substr( $hash, 0, 6 ) ) % $window;
+		$end    = ( (int) floor( ( time() + $offset ) / $window ) + 1 ) * $window - $offset;
+		// Window end first, fixed width: expired counters form one range of the
+		// option_name index and can be deleted in a single statement.
+		return array(
+			'max'  => $max,
+			'name' => 'xrv_rl_' . sprintf( '%010d', $end ) . '_' . substr( $hash, 0, 24 ),
+		);
+	}
+
+	private static function limited( $bucket ) {
+		$messages = array(
+			'check'  => __( 'Too many checks from your network. Please wait a few minutes and try again.' ),
+			'login'  => __( 'Too many sign-in tests from your network. Please wait a few minutes and try again.' ),
+			'target' => __( 'This site has been tested too many times recently. Please try again later.' ),
+			'global' => __( 'The validator is very busy right now. Please try again in a few minutes.' ),
+		);
+		return new WP_Error( 'rate_limited', isset( $messages[ $bucket ] ) ? $messages[ $bucket ] : $messages['check'] );
+	}
+
+	/** True when this bucket's counter is used up for the current window (read only). */
+	public static function exhausted( $bucket, $key ) {
+		global $wpdb;
+		$c = self::counter( $bucket, $key );
+		if ( null === $c ) {
+			return false;
+		}
+		$value = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $c['name'] ) );
+		return null !== $value && (int) $value >= $c['max'];
+	}
+
+	/**
+	 * Count one request against each bucket. First a read-only check of every
+	 * bucket: a request that would be refused creates no counter rows (so a used
+	 * up site-wide or per-target allowance cannot be used to fill the options
+	 * table with one row per visitor). Then the per-visitor and per-target
+	 * counters, and the site-wide one last, so requests turned away by their own
+	 * limit do not use up everyone's allowance.
+	 *
+	 * @param array $limits bucket => key.
+	 * @return true|WP_Error
+	 */
+	public static function admit( $limits ) {
+		$global = null;
+		if ( isset( $limits['global'] ) ) {
+			$global = $limits['global'];
+			unset( $limits['global'] );
+		}
+		$all = null === $global ? $limits : array( 'global' => $global ) + $limits;
+		foreach ( $all as $bucket => $key ) {
+			if ( self::exhausted( $bucket, $key ) ) {
+				return self::limited( $bucket );
+			}
+		}
+		foreach ( $limits as $bucket => $key ) {
+			$hit = self::hit( $bucket, $key );
+			if ( is_wp_error( $hit ) ) {
+				return $hit;
+			}
+		}
+		return null === $global ? true : self::hit( 'global', $global );
+	}
+
+	public static function hit( $bucket, $key ) {
+		global $wpdb;
+		$c = self::counter( $bucket, $key );
+		if ( null === $c ) {
+			return true;
+		}
+		// Two single statements, each atomic in the database: create the counter,
+		// then add one only while it is below the limit. Concurrent requests cannot
+		// both take the last unit, and no increment is lost.
+		$wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, '0', 'no')", $c['name'] ) );
+		$updated = $wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->options} SET option_value = option_value + 1 WHERE option_name = %s AND option_value + 0 < %d", $c['name'], $c['max'] ) );
+
+		if ( 1 === wp_rand( 1, 50 ) && function_exists( 'xml_rpc_validator_delete_expired_counters' ) ) {
+			xml_rpc_validator_delete_expired_counters();
+		}
+		if ( false === $updated ) {
+			return new WP_Error( 'busy', __( 'The validator is busy right now. Please try again in a minute.' ) );
+		}
+		return 1 === (int) $updated ? true : self::limited( $bucket );
+	}
+
+	/**
+	 * Take one of the site-wide validation slots. Each slot is an options row
+	 * created with INSERT IGNORE, so two requests can never hold the same slot.
+	 * Slots are released at shutdown and expire after slot_ttl seconds.
+	 *
+	 * @return true|WP_Error
+	 */
+	public static function acquire_slot() {
+		global $wpdb;
+		$s = self::settings();
+		if ( (int) $s['concurrency'] <= 0 ) {
+			return true; // limit disabled
+		}
+		$max = (int) $s['concurrency'];
+		$ttl = max( 30, (int) $s['slot_ttl'] );
+		$now = time();
+
+		for ( $i = 0; $i < $max; $i++ ) {
+			$name  = 'xrv_slot_' . $i;
+			$value = ( $now + $ttl ) . ':' . wp_generate_password( 12, false );
+			if ( self::insert_slot( $name, $value ) ) {
+				return self::hold( $name, $value );
+			}
+			$current = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $name ) );
+			if ( is_string( $current ) && (int) $current < $now ) {
+				$wpdb->delete( $wpdb->options, array( 'option_name' => $name, 'option_value' => $current ) );
+				if ( self::insert_slot( $name, $value ) ) {
+					return self::hold( $name, $value );
+				}
+			}
+		}
+		return new WP_Error( 'busy', __( 'The validator is busy right now. Please try again in a minute.' ) );
+	}
+
+	private static function insert_slot( $name, $value ) {
+		global $wpdb;
+		$rows = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')", $name, $value ) );
+		return 1 === (int) $rows;
+	}
+
+	private static function hold( $name, $value ) {
+		self::$held[ $name ] = $value;
+		if ( ! self::$shutdown_registered ) {
+			self::$shutdown_registered = true;
+			register_shutdown_function( array( __CLASS__, 'release_slots' ) );
+		}
+		return true;
+	}
+
+	public static function release_slots() {
+		global $wpdb;
+		foreach ( self::$held as $name => $value ) {
+			$wpdb->delete( $wpdb->options, array( 'option_name' => $name, 'option_value' => $value ) );
+		}
+		self::$held = array();
+	}
+}
+
+/* ------------------------------------------------------------------------- *
+ * Logging and error rendering
+ * ------------------------------------------------------------------------- */
 
 class xml_rpc_validator_utils {
-		
+
+	const MAX_BUFFER = 524288; // total log size sent to the browser
+	const MAX_ENTRY  = 32768;  // largest single log entry
+
 	var $validator_logging = 1;
-	var $logging_on_file = 0;
 	var $logging_buffer = '';
-	var $sensitive_strings = array(); //values (passwords) to scrub from every log entry
+	var $sensitive_strings = array();
 	var $xml_rpc_validator_errors = null;
-	var $default_error_message =  'We encourage you to visit the support page for troubleshooting help. '.
-								  '<a href="https://apps.wordpress.com/support/">Link to Mobile Apps Support Page.</a>';
+	var $default_error_message = 'We encourage you to visit the support page for troubleshooting help. <a href="https://apps.wordpress.com/support/">Link to Mobile Apps Support Page.</a>';
 	var $xml_rpc_server_errors = array(
-		'401'	=>  '<a href="https://apps.wordpress.com/support/">Link to Mobile Apps Support Page.</a>',
-		'405'	=>  '<a href="https://apps.wordpress.com/support/">Link to Mobile Apps Support Page.</a>',
-		'412'	=>  '<a href="https://apps.wordpress.com/support/">Link to Mobile Apps Support Page.</a>',
-		'invalid_content_type'	=>  'The server is not returning proper XML-RPC content. This usually means XML-RPC access is blocked by a security plugin, .htaccess rules, or server configuration.',
-		'blocked_xmlrpc'	=>  'The XML-RPC endpoint is being redirected or blocked. Check your security plugins (e.g., Wordfence, iThemes Security) or contact your hosting provider.'
+		'401'                  => '<a href="https://apps.wordpress.com/support/">Link to Mobile Apps Support Page.</a>',
+		'405'                  => '<a href="https://apps.wordpress.com/support/">Link to Mobile Apps Support Page.</a>',
+		'412'                  => '<a href="https://apps.wordpress.com/support/">Link to Mobile Apps Support Page.</a>',
+		'invalid_content_type' => 'The server is not returning proper XML-RPC content. This usually means XML-RPC access is blocked by a security plugin, .htaccess rules, or server configuration.',
+		'blocked_xmlrpc'       => 'The XML-RPC endpoint is being redirected or blocked. Check your security plugins (e.g., Wordfence, iThemes Security) or contact your hosting provider.',
+		'unsafe_url'           => 'Check the address. The validator only checks sites that are publicly reachable on the internet.',
+		'insecure_redirect'    => 'Make the site serve its pages over HTTPS without redirecting to plain HTTP.',
+		'rate_limited'         => '',
+		'busy'                 => '',
+		'time_budget_exceeded' => 'Make sure the site responds quickly, then try again.',
+		'missing_credentials'  => '',
 	);
+
+	private $truncated = false;
 
 	function __construct() {
-	$this->xml_rpc_validator_errors = array(
-		'USERNAME_OR_PASS_ERROR'		=> array(
-			'code'			=> 403,
-			'message'		=> '',
-			'workaround'	=> ''
-		),
-		'NO_RSD_FOUND'		=> array(
-			'code'			=> 1000000,
-			'message'		=> __('Sorry, we cannot find the RSD Endpoint link in the src code of the page. The RSD document contains the URL to the XML-RPC endpoint.'),
-			'workaround'	=> $this->default_error_message
-		),
-		'EMPTY_RSD'			=> array(
-			'code'			=> 1000001,
-			'message'		=> __('The RSD document is empty.'),
-			'workaround'	=> $this->default_error_message
-		),
-		'MALFORMED_RSD'		=> array(
-			'code'			=> 1000002,
-			'message'		=> __('The RSD document is not well formed. There are characters before the xml preamble.'),
-			'workaround'	=> $this->default_error_message
-		),
-		'NO_XMLRPC_IN_RSD_FOUND'		=> array(
-			'code'			=> 1000004,
-			'message'		=> __('We cannot find the XML-RPC Endpoint within the RSD document.'),
-			'workaround'	=> $this->default_error_message
-		),
-		'MISSING_XMLRPC_METHODS'		=> array(
-			'code'			=> 1000005,
-			'message'		=> __('The following XML-RPC methods are missing from your site: '),
-			'workaround'	=> 'Please upgrade your installation of WordPress on your site.'
-		),
-		'XMLRPC_RESPONSE_EMPTY'		=> array(
-			'code'			=> 1000006,
-			'message'		=> __('The XML-RPC response document is empty.'),
-			'workaround'	=> $this->default_error_message
-		),
-		'XMLRPC_RESPONSE_MALFORMED_1'		=> array(
-			'code'			=> 1000007,
-			'message'		=> __('The XML-RPC response document is not well formed. There are characters before the xml preamble'),
-			'workaround'	=> $this->default_error_message
-		),
-		'XMLRPC_RESPONSE_MALFORMED_2'		=> array(
-			'code'			=> 1000008,
-			'message'		=> __('Parse error. The XML-RPC response document is not well formed'),
-			'workaround'	=> $this->default_error_message
-		),
-		'XMLRPC_RESPONSE_CONTAINS_INVALID_CHARACTERS'		=> array(
-			'code'			=> 1000009,
-			'message'		=> __('The XML-RPC response document contains characters outside the XML range'),
-			'workaround'	=> $this->default_error_message
-		),
-		'CANNOT_CHECK_WP_VERSION'	=> array(
-			'code'			=> 1000010,
-			'message'		=> __('Can\'t check your WordPress version'),
-			'workaround'	=> $this->default_error_message
-		),
-		'NEW_WP_VERSION_AVAILABLE'	=> array(
-			'code'			=> 1000011,
-			'message'		=> __('<a href="http://codex.wordpress.org/Version_%1$s">WordPress %1$s</a> is available! Please update now.'),
-			'workaround'	=> ''
-		),
-	);
-
+		$this->xml_rpc_validator_errors = array(
+			'USERNAME_OR_PASS_ERROR'                      => array(
+				'code'       => 403,
+				'message'    => '',
+				'workaround' => '',
+			),
+			'NO_RSD_FOUND'                                => array(
+				'code'       => 1000000,
+				'message'    => __( 'Sorry, we cannot find the RSD Endpoint link in the src code of the page. The RSD document contains the URL to the XML-RPC endpoint.' ),
+				'workaround' => $this->default_error_message,
+			),
+			'EMPTY_RSD'                                   => array(
+				'code'       => 1000001,
+				'message'    => __( 'The RSD document is empty.' ),
+				'workaround' => $this->default_error_message,
+			),
+			'MALFORMED_RSD'                               => array(
+				'code'       => 1000002,
+				'message'    => __( 'The RSD document is not well formed. There are characters before the xml preamble.' ),
+				'workaround' => $this->default_error_message,
+			),
+			'NO_XMLRPC_IN_RSD_FOUND'                      => array(
+				'code'       => 1000004,
+				'message'    => __( 'We cannot find the XML-RPC Endpoint within the RSD document.' ),
+				'workaround' => $this->default_error_message,
+			),
+			'MISSING_XMLRPC_METHODS'                      => array(
+				'code'       => 1000005,
+				'message'    => __( 'The following XML-RPC methods are missing from your site: ' ),
+				'workaround' => 'Please upgrade your installation of WordPress on your site.',
+			),
+			'XMLRPC_RESPONSE_EMPTY'                       => array(
+				'code'       => 1000006,
+				'message'    => __( 'The XML-RPC response document is empty.' ),
+				'workaround' => $this->default_error_message,
+			),
+			'XMLRPC_RESPONSE_MALFORMED_1'                 => array(
+				'code'       => 1000007,
+				'message'    => __( 'The XML-RPC response document is not well formed. There are characters before the xml preamble' ),
+				'workaround' => $this->default_error_message,
+			),
+			'XMLRPC_RESPONSE_MALFORMED_2'                 => array(
+				'code'       => 1000008,
+				'message'    => __( 'Parse error. The XML-RPC response document is not well formed' ),
+				'workaround' => $this->default_error_message,
+			),
+			'XMLRPC_RESPONSE_CONTAINS_INVALID_CHARACTERS' => array(
+				'code'       => 1000009,
+				'message'    => __( 'The XML-RPC response document contains characters outside the XML range' ),
+				'workaround' => $this->default_error_message,
+			),
+			'CANNOT_CHECK_WP_VERSION'                     => array(
+				'code'       => 1000010,
+				'message'    => __( 'Can\'t check your WordPress version' ),
+				'workaround' => $this->default_error_message,
+			),
+			'NEW_WP_VERSION_AVAILABLE'                    => array(
+				'code'       => 1000011,
+				'message'    => __( '<a href="http://codex.wordpress.org/Version_%1$s">WordPress %1$s</a> is available! Please update now.' ),
+				'workaround' => '',
+			),
+		);
 	}
-	
+
 	/**
-	 * Register a value (e.g. a password) that must never appear in the log.
-	 * Every subsequent log entry has this value scrubbed out.
-	 *
-	 * @param string $value
+	 * Register a secret (password or Basic-auth blob) that must never appear in
+	 * the log. Request bodies are logged with credentials replaced before they
+	 * are built; this is the second line of defence for any other text.
 	 */
 	function add_sensitive( $value ) {
-		// Require a minimum length so a 1-2 char secret can't blank out unrelated log text.
-		if ( is_string( $value ) && strlen( $value ) >= 3 && ! in_array( $value, $this->sensitive_strings, true ) ) {
+		// Passwords in request bodies and Authorization headers are replaced before
+		// logging, whatever their length. This substring pass is a second line of
+		// defence and skips short values: replacing "xml" or "admin" everywhere
+		// would both mangle the log and reveal the password.
+		if ( is_string( $value ) && strlen( $value ) >= 8 && ! in_array( $value, $this->sensitive_strings, true ) ) {
 			$this->sensitive_strings[] = $value;
 		}
 	}
 
-	/**
-	 * Replace any registered sensitive value (and its HTML/XML-escaped form)
-	 * with a redaction marker, so credentials never leak into the log buffer,
-	 * the on-screen log, or validator.log.
-	 *
-	 * @param string $msg
-	 * @return string
-	 */
 	function redact( $msg ) {
-		foreach ( $this->sensitive_strings as $secret ) {
-			$needles = array_unique( array( $secret, htmlspecialchars( $secret, ENT_QUOTES ), base64_encode( $secret ) ) );
-			$msg     = str_replace( $needles, '[REDACTED]', $msg );
+		if ( empty( $this->sensitive_strings ) ) {
+			return $msg;
 		}
-		return $msg;
+		$needles = array();
+		foreach ( $this->sensitive_strings as $secret ) {
+			$forms = array(
+				$secret,
+				htmlspecialchars( $secret, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8' ),
+				htmlspecialchars( $secret, ENT_COMPAT | ENT_HTML401, 'UTF-8' ),
+				htmlspecialchars( $secret, ENT_NOQUOTES, 'UTF-8' ),
+				base64_encode( $secret ),
+				rawurlencode( $secret ),
+				urlencode( $secret ),
+			);
+			foreach ( $forms as $form ) {
+				if ( '' !== $form ) {
+					$needles[ $form ] = true;
+				}
+			}
+		}
+		$needles = array_keys( $needles );
+		usort(
+			$needles,
+			function ( $a, $b ) {
+				return strlen( $b ) - strlen( $a );
+			}
+		);
+		return str_replace( $needles, '[REDACTED]', $msg );
+	}
+
+	private function append_row( $html_cell ) {
+		if ( $this->truncated ) {
+			return;
+		}
+		$row = '<tr><td>' . gmdate( 'Y-m-d H:i:s' ) . '</td><td>' . $html_cell . '</td></tr>';
+		if ( strlen( $this->logging_buffer ) + strlen( $row ) > self::MAX_BUFFER ) {
+			$this->truncated       = true;
+			$this->logging_buffer .= '<tr><td></td><td>[log truncated]</td></tr>';
+			return;
+		}
+		$this->logging_buffer .= $row;
+	}
+
+	function logIO( $io, $msg ) {
+		if ( $this->validator_logging ) {
+			$msg = $this->redact( (string) $msg );
+			if ( strlen( $msg ) > self::MAX_ENTRY ) {
+				$msg = substr( $msg, 0, self::MAX_ENTRY ) . "\n[...truncated]";
+			}
+			$this->append_row( xml_rpc_validator_esc( $msg ) );
+		}
+		return true;
+	}
+
+	function logXML( $io, $msg ) {
+		if ( $this->validator_logging ) {
+			$msg = $this->redact( (string) $msg );
+			$this->append_row( '<pre>' . xml_rpc_validator_esc( $this->xmlpp( $msg ) ) . '</pre>' );
+		}
+		return true;
 	}
 
 	/**
-	 * xml_rpc_validator_logIO() - Writes logging info to file/screen.
-	 *
-	 * @uses $xmlrpc_logging
-	 * @package WordPress
-	 * @subpackage Logging
-	 *
-	 * @param string $io Whether input or output
-	 * @param string $msg Information describing logging reason.
-	 * @return bool Always return true
+	 * Indent an XML document for the log. Only small, DTD-free documents are
+	 * pretty-printed; anything else is shown as-is (and cut at MAX_ENTRY bytes),
+	 * so a hostile response cannot blow up memory here.
 	 */
-	function logIO($io,$msg) {
-		if ($this->validator_logging) {
-			$msg  = $this->redact($msg);
-			$date = gmdate("Y-m-d H:i:s ");
-			$iot = ($io == "I") ? " Input: " : " Output: ";
-
-			$this->logging_buffer.= '<tr><td>'.$date.'</td><td>'.esc_html($msg).'</td></tr>';
-			
-			if ($this->logging_on_file) {
-				$fp = fopen( constant('XMLRPC_VALIDATOR_PLUGIN_DIR').'/validator.log',"a+" );
-				fwrite($fp, "\n\n".$date.$iot.$msg);
-				fclose($fp);
+	function xmlpp( $xml, $html_output = false ) {
+		$xml       = (string) $xml;
+		$truncated = false;
+		if ( strlen( $xml ) > self::MAX_ENTRY ) {
+			$xml       = substr( $xml, 0, self::MAX_ENTRY );
+			$truncated = true;
+		}
+		$pretty = $xml;
+		if ( ! $truncated && '' !== trim( $xml ) && xml_rpc_validator_xml_is_plain( $xml ) && class_exists( 'DOMDocument' ) ) {
+			$previous = libxml_use_internal_errors( true );
+			try {
+				$dom                     = new DOMDocument();
+				$dom->preserveWhiteSpace = false;
+				$dom->formatOutput       = true;
+				if ( $dom->loadXML( $xml, LIBXML_NONET | LIBXML_NOBLANKS ) && null === $dom->doctype ) {
+					$out = $dom->saveXML();
+					if ( is_string( $out ) && strlen( $out ) <= 4 * strlen( $xml ) + 4096 ) {
+						$pretty = $out;
+					}
+				}
+			} catch ( Throwable $e ) {
+				$pretty = $xml;
+			} finally {
+				libxml_clear_errors();
+				libxml_use_internal_errors( $previous );
 			}
 		}
-		return true;
-	}
-
-	function logXML($io,$msg) {
-		if ($this->validator_logging) {
-			$msg  = $this->redact($msg);
-			$date = gmdate("Y-m-d H:i:s ");
-			$iot = ($io == "I") ? " Input: " : " Output: ";
-
-			$this->logging_buffer.= '<tr><td>'.$date.'</td><td><pre>'.$this->xmlpp($msg, true).'</pre></td></tr>';
-
-			if ($this->logging_on_file) {
-				$fp = fopen( constant('XMLRPC_VALIDATOR_PLUGIN_DIR').'/validator.log',"a+" );
-				fwrite($fp, "\n\n".$date.$iot.$msg);
-				fclose($fp);
-			}
+		if ( $truncated ) {
+			$pretty .= "\n[...truncated]";
 		}
-		return true;
+		return $html_output ? xml_rpc_validator_esc( $pretty ) : $pretty;
 	}
 
-	/** Prettifies an XML string into a human-readable and indented work of art
-	 *  @param string $xml The XML as a string
-	 *  @param boolean $html_output True if the output should be escaped (for use in HTML)
-	 */
-	function xmlpp($xml, $html_output=false) {
-		try {
-			$xml_obj = new SimpleXMLElement($xml);
-			$level = 4;
-			$indent = 0; // current indentation level
-			$pretty = array();
+	function printErrors( $wp_error = '' ) {
+		if ( ! ( $wp_error instanceof WP_Error ) ) {
+			$wp_error = new WP_Error();
+		}
+		if ( ! $wp_error->get_error_code() ) {
+			return '';
+		}
 
-			// get an array containing each XML element
-			$xml = explode("\n", preg_replace('/>\s*</', ">\n<", $xml_obj->asXML()));
+		// Messages may carry our own intentional links; allow only minimal markup
+		// so that a remote string can never inject active content.
+		$allowed_msg_html = array(
+			'a'      => array(
+				'href'   => array(),
+				'title'  => array(),
+				'target' => array(),
+				'rel'    => array(),
+			),
+			'br'     => array(),
+			'em'     => array(),
+			'strong' => array(),
+			'b'      => array(),
+		);
 
-			// shift off opening XML tag if present
-			if (count($xml) && preg_match('/^<\?\s*xml/', $xml[0])) {
-				$pretty[] = array_shift($xml);
+		$errors_html = '';
+		foreach ( $wp_error->get_error_codes() as $code ) {
+			$errors_html .= '<tr><td>' . xml_rpc_validator_esc( $code ) . '</td><td>';
+			// Messages can come from remote servers or from WordPress core (which may
+			// embed a remote URL), so they are shown as text. Only the plugin's own
+			// update notice carries a link.
+			// Marked by the code that builds it, not by its error code: a remote server
+			// can send any faultCode, including the plugin's own.
+			$template_data = $wp_error->get_error_data( $code );
+			$is_template   = is_array( $template_data ) && ! empty( $template_data['xrv_local_markup'] );
+			foreach ( $wp_error->get_error_messages( $code ) as $error_msg ) {
+				$errors_html .= ( $is_template ? wp_kses( (string) $error_msg, $allowed_msg_html ) : xml_rpc_validator_esc( $error_msg ) ) . '<br/>';
 			}
+			$errors_html .= '</td>';
 
-			foreach ($xml as $el) {
-				if (preg_match('/^<([\w])+[^>\/]*>$/U', $el)) {
-					// opening tag, increase indent
-					$pretty[] = str_repeat(' ', $indent) . $el;
-					$indent += $level;
-				} else {
-					if (preg_match('/^<\/.+>$/', $el)) {
-						$indent -= $level;  // closing tag, decrease indent
-					}
-					if ($indent < 0) {
-						$indent += $level;
-					}
-					$pretty[] = str_repeat(' ', $indent) . $el;
+			$error_data = $wp_error->get_error_data( $code );
+			if ( is_array( $error_data ) ) {
+				unset( $error_data['xrv_local_markup'] ); // rendering flag, not information
+			}
+			if ( is_array( $error_data ) ) {
+				$error_data = implode( ', ', array_map( 'strval', array_filter( $error_data, 'is_scalar' ) ) );
+			}
+			$errors_html .= '<td>' . ( is_scalar( $error_data ) && '' !== (string) $error_data ? xml_rpc_validator_esc( $error_data ) : '' ) . '</td>';
+
+			$workaround_html  = '';
+			$workaround_found = false;
+			foreach ( $this->xml_rpc_validator_errors as $error_obj ) {
+				if ( $error_obj['code'] == $code ) { // phpcs:ignore Universal.Operators.StrictComparisons -- 403 vs '403'
+					$workaround_html  = $error_obj['workaround'];
+					$workaround_found = true;
+					break;
 				}
 			}
-			$xml = implode("\n", $pretty);
-			return ($html_output) ? htmlentities($xml) : $xml;
-		} catch (Exception $e) {
-				return esc_html($xml);
-		}
-	}
-
-	function printErrors($wp_error = ''){
-	
-		if ( empty($wp_error) )
-		$wp_error = new WP_Error();
-	
-		if ( $wp_error->get_error_code() ) {
-			$errors_html = '';
-			// Message column may contain our own intentional links; allow only minimal
-			// markup so that any un-escaped remote string can never inject active content.
-			$allowed_msg_html = array(
-				'a'      => array( 'href' => array(), 'title' => array(), 'target' => array(), 'rel' => array() ),
-				'br'     => array(),
-				'em'     => array(),
-				'strong' => array(),
-				'b'      => array(),
-			);
-			foreach ( $wp_error->get_error_codes() as $code ) {
-				$errors_html .= '<tr>';
-				// $code can be a remote XML-RPC fault code / HTTP status, so escape it.
-				$errors_html .= '<td>'.esc_html($code).'</td>';
-
-				$errors_html .= '<td>';
-				// Messages are either our own trusted strings (which intentionally
-				// contain <a> links) or remote strings already escaped at the point
-				// the WP_Error was created (see wp_xmlrpc_client::open / downloadContent).
-				foreach ( $wp_error->get_error_messages($code) as $error_msgs ) {
-					$errors_html .= wp_kses( $error_msgs, $allowed_msg_html ).'<br/>';
-				}
-				$errors_html .= '</td>';
-
-				// $error_data can carry remote-controlled content (e.g. the missing
-				// method list built from the server's system.listMethods response).
-				$error_data = $wp_error->get_error_data($code);
-				if ( !empty($error_data) )
-					$errors_html .= '<td>'.esc_html($error_data).'</td>';
-				else
-					$errors_html .= '<td></td>';
-					
-				//print the workaround
-				$errors_html .= '<td>';
-				$workorund_html = null;
-				$workaround_found = false; // distinguishes "matched with an empty workaround" from "no match"
-				$is_validator_error = false;
-				//read the workaround for this error
-				foreach ( $this->xml_rpc_validator_errors as $error_obj ) {
-					if( $error_obj['code'] == $code ){
-						//print the workaround on screen
-						$workorund_html = $error_obj['workaround'];
+			if ( ! $workaround_found ) {
+				foreach ( $this->xml_rpc_server_errors as $server_code => $server_workaround ) {
+					if ( (string) $server_code === (string) $code ) {
+						$workaround_html  = $server_workaround;
 						$workaround_found = true;
-						$is_validator_error = true;
-						break;
 					}
 				}
-
-				if ( ! $is_validator_error ) {
-					foreach ( $this->xml_rpc_server_errors as $server_code => $server_workaround ) {
-						if( $server_code == $code ) {
-							$workorund_html =  $server_workaround;
-							$workaround_found = true;
-						}
-					}
-				}
-
-				// Only fall back to the default help text when no workaround matched at all;
-				// a matched-but-empty workaround (e.g. the self-contained "new version" notice) stays empty.
-				if ( $workaround_found )
-					$errors_html .= $workorund_html;
-				else
-					$errors_html .=	$this->default_error_message;
-				
-				$errors_html .= '</td>';
-				$errors_html .= '</tr>';
 			}
-	
-			if ( !empty($errors_html) ) {
-				return '<table><tr><th>Code</th><th>Description</th><th>Additional Info</th><th>Workaround</th></tr>'
-				.$errors_html.'</table>';
-			}
-	
-			else return '';
+			$errors_html .= '<td>' . wp_kses( $workaround_found ? $workaround_html : $this->default_error_message, $allowed_msg_html ) . '</td></tr>';
 		}
+
+		return '<table><tr><th>Code</th><th>Description</th><th>Additional Info</th><th>Workaround</th></tr>' . $errors_html . '</table>';
 	}
-		 
-	function show_log_on_video( ) {
-		$content = '<table><tr><th>Date</th><th>Message</th></tr>'.$this->logging_buffer.'</table>';
-		return $content;
+
+	function show_log_on_video() {
+		return '<table><tr><th>Date</th><th>Message</th></tr>' . $this->logging_buffer . '</table>';
 	}
 }
 
-/**
- * xml_rpc_validator_logIO() - Writes logging info to file/screen.
- *
- * @uses $xmlrpc_logging
- * @package WordPress
- * @subpackage Logging
- *
- * @param string $io Whether input or output
- * @param string $msg Information describing logging reason.
- * @return bool Always return true
- */
-function xml_rpc_validator_logIO($io,$msg) {
+function xml_rpc_validator_logIO( $io, $msg ) {
 	global $xml_rpc_validator_utils;
-	$xml_rpc_validator_utils->logIO($io,$msg);
+	$xml_rpc_validator_utils->logIO( $io, $msg );
 }
 
-function xml_rpc_validator_logXML($io, $msg) {
+function xml_rpc_validator_logXML( $io, $msg ) {
 	global $xml_rpc_validator_utils;
-	$xml_rpc_validator_utils->logXML($io,$msg);
+	$xml_rpc_validator_utils->logXML( $io, $msg );
 }
 
+/* ------------------------------------------------------------------------- *
+ * Validation of a site
+ * ------------------------------------------------------------------------- */
 
 class Blog_Validator {
 	var $site_URL;
 	var $xmlrpc_endpoint_URL;
 
-	var $userBlogs; //array of blogs
-	var $userBlogsErrors = Array(); //array of wp_errors got during testing the xml-rpc calls
+	var $userBlogs;
+	var $userBlogsErrors = array();
 
-	//used when tests private calls
-	var	$user_login;
-	var	$user_pass;
+	var $user_login = '';
+	var $user_pass  = '';
 
-	//for blogs behind HTTP basic Auth
-	var	$HTTP_auth_user_login;
-	var	$HTTP_auth_user_pass;
+	var $HTTP_auth_user_login = '';
+	var $HTTP_auth_user_pass  = '';
 
-	//The user agent to set on requestes
-	var $user_agent = USER_AGENT;
+	var $user_agent = XMLRPC_VALIDATOR_USER_AGENT;
 
+	/** Final URL of the last downloadContent() call, after redirects. */
+	var $last_url = '';
 
-	function __construct($URL) {
-		$this->site_URL = $URL;
+	function __construct( $URL ) {
+		$this->site_URL = (string) $URL;
 	}
 
-	function setWPCredential ($user, $pass) {
+	function setWPCredential( $user, $pass ) {
 		global $xml_rpc_validator_utils;
-		$this->user_login= $user;
-		$this->user_pass = $pass;
-		// The WP password is serialized into the XML-RPC request body that gets logged; scrub it.
-		$xml_rpc_validator_utils->add_sensitive($pass);
+		$this->user_login = (string) $user;
+		$this->user_pass  = (string) $pass;
+		$xml_rpc_validator_utils->add_sensitive( $this->user_pass );
 	}
 
-	function setHTTPCredential ($user, $pass) {
+	function setHTTPCredential( $user, $pass ) {
 		global $xml_rpc_validator_utils;
-		$this->HTTP_auth_user_login = $user;
-		$this->HTTP_auth_user_pass = $pass;
-		$xml_rpc_validator_utils->add_sensitive($pass);
+		$this->HTTP_auth_user_login = (string) $user;
+		$this->HTTP_auth_user_pass  = (string) $pass;
+		$xml_rpc_validator_utils->add_sensitive( $this->HTTP_auth_user_pass );
+		$xml_rpc_validator_utils->add_sensitive( base64_encode( $this->HTTP_auth_user_login . ':' . $this->HTTP_auth_user_pass ) );
 	}
 
-	function setUserAgent ( $ua ) {
-		// Strip control chars (incl. CR/LF) so a crafted UA cannot inject extra HTTP headers.
-		$this->user_agent = preg_replace( '/[\x00-\x1F\x7F]/', '', (string) $ua );
+	function setUserAgent( $ua ) {
+		// Strip control characters (incl. CR/LF) so a crafted value cannot inject headers.
+		$ua               = preg_replace( '/[\x00-\x1F\x7F]/', '', (string) $ua );
+		$this->user_agent = ( '' === trim( $ua ) ) ? XMLRPC_VALIDATOR_USER_AGENT : substr( $ua, 0, 512 );
 	}
-	
-	function getUsersBlogs() { 
 
-		if( ! empty( $this->user_login ) ) {
+	/** Basic-auth header for $url, or null when credentials must not go there. */
+	private function basic_auth_header_for( $url ) {
+		if ( '' === $this->HTTP_auth_user_login ) {
+			return null;
+		}
+		$origin = '' !== $this->site_URL ? $this->site_URL : $this->xmlrpc_endpoint_URL;
+		if ( ! xml_rpc_validator_same_site( $origin, $url ) ) {
+			$host = wp_parse_url( (string) $url, PHP_URL_HOST );
+			xml_rpc_validator_logIO( 'O', 'Not sending your HTTP Basic credentials to ' . $host . ' because it is not the site you entered or one of its subdomains (or the connection would not be encrypted). If the site uses other subdomains, enter its main domain (for example example.com instead of www.example.com).' );
+			return null;
+		}
+		return 'Basic ' . base64_encode( $this->HTTP_auth_user_login . ':' . $this->HTTP_auth_user_pass );
+	}
 
-			//starts with real xmlrpc calls
-			$client = new wp_xmlrpc_client( $this->xmlrpc_endpoint_URL, false, $this->user_agent );
+	private function new_client( $url ) {
+		$client = new wp_xmlrpc_client( $url, false, $this->user_agent );
+		$auth   = $this->basic_auth_header_for( $url );
+		if ( $auth ) {
+			$client->set_basic_header( $auth );
+		}
+		$client->set_secrets(
+			array_values(
+				array_filter(
+					array( $this->user_pass, $this->HTTP_auth_user_pass ),
+					function ( $secret ) {
+						return is_string( $secret ) && '' !== $secret;
+					}
+				)
+			)
+		);
+		return $client;
+	}
 
-			if(! empty($this->HTTP_auth_user_login)) {
-				$client->setHTTPCredential($this->HTTP_auth_user_login, $this->HTTP_auth_user_pass);
+	function getUsersBlogs() {
+		global $xml_rpc_validator_errors;
+		if ( '' === $this->user_login ) {
+			return new WP_Error( 'missing_credentials', __( 'Please enter a username and password.' ) );
+		}
+		$client = $this->new_client( $this->xmlrpc_endpoint_URL );
+		$result = $client->open( 'wp.getUsersBlogs', $this->user_login, $this->user_pass );
+		if ( is_wp_error( $result ) ) {
+			$this->userBlogs = $result;
+			return $result;
+		}
+		if ( ! is_array( $result ) ) {
+			$error_obj = $xml_rpc_validator_errors['XMLRPC_RESPONSE_MALFORMED_2'];
+			return new WP_Error( $error_obj['code'], $error_obj['message'], 'wp.getUsersBlogs did not return a list of blogs.' );
+		}
+		$blogs = array();
+		foreach ( $result as $blog ) {
+			if ( ! is_array( $blog ) || ! isset( $blog['xmlrpc'] ) || ! is_string( $blog['xmlrpc'] ) || '' === $blog['xmlrpc'] ) {
+				continue;
 			}
-			$this->userBlogs = $client->open('wp.getUsersBlogs', $this->user_login, $this->user_pass);
-			if( is_wp_error( $this->userBlogs ) ) {
-				return $this->userBlogs;
-			}
-			//xml_rpc_validator_logIO("O", print_r ($this->userBlogs, TRUE));
-
-		}//end xmlrpc calls
-
+			$blogs[] = array(
+				'xmlrpc'   => $blog['xmlrpc'],
+				'blogName' => ( isset( $blog['blogName'] ) && is_scalar( $blog['blogName'] ) ) ? (string) $blog['blogName'] : '',
+			);
+		}
+		$this->userBlogs = $blogs;
 		return true;
 	}
-	
-	function execute_call( $method_name, $parameters = NULL ) { 
 
-		if(! empty($this->user_login)) {
-			$client = new wp_xmlrpc_client( $this->xmlrpc_endpoint_URL, false, $this->user_agent );
-
-			if(! empty($this->HTTP_auth_user_login)) {
-				$client->setHTTPCredential($this->HTTP_auth_user_login, $this->HTTP_auth_user_pass);
-			}
-
-			if ( $parameters != NULL )
-				$result = $client->open($method_name, '', $this->user_login, $this->user_pass, $parameters);
-			else 
-				$result = $client->open($method_name, '', $this->user_login, $this->user_pass);
-		
-			return $result;
-		}//end xmlrpc calls
-		return NULL;
+	function execute_call( $method_name, $parameters = null ) {
+		if ( '' === $this->user_login ) {
+			return new WP_Error( 'missing_credentials', __( 'Please enter a username and password.' ) );
+		}
+		$client = $this->new_client( $this->xmlrpc_endpoint_URL );
+		if ( null !== $parameters ) {
+			return $client->open( $method_name, '', $this->user_login, $this->user_pass, $parameters );
+		}
+		return $client->open( $method_name, '', $this->user_login, $this->user_pass );
 	}
-	
+
 	/*
-	 * This function discorver and validate the XML-RPC endpoint
-	 * 1.Discover the XML-RPC Endpoint
-	 * 2.Verify the response from the endpoint
-	 * 3.Verify that the XML-RPC methods are all available
-	 * 4.Verify that the XML-RPC service is active
+	 * Discover and validate the XML-RPC endpoint:
+	 * 1. Discover the endpoint (guess <site>/xmlrpc.php, else follow the RSD link)
+	 * 2. Verify the response from the endpoint
+	 * 3. Verify that the XML-RPC methods are all available
+	 * 4. Verify that authenticated methods respond
 	 */
 	function find_and_validate_xmlrpc_endpoint() {
 		global $xml_rpc_validator_errors;
-		/*check the string inserted by user */
-		$pos = strripos($this->site_URL, 'xmlrpc.php');
-		if ($pos !== false) {
-			//use the url as-is
+
+		if ( false !== strripos( $this->site_URL, 'xmlrpc.php' ) ) {
 			$this->xmlrpc_endpoint_URL = $this->site_URL;
-			xml_rpc_validator_logIO("O", "The string 'xmlrpc.php' found in the input URL '" .  $this->site_URL. "'. The validator will use the input URL as-is, without launching the XML-RPC discovery process.");
+			xml_rpc_validator_logIO( 'O', "The string 'xmlrpc.php' found in the input URL '" . $this->site_URL . "'. The validator will use the input URL as-is, without launching the XML-RPC discovery process." );
 		} else {
-			//try to guess the endpoint by appending the xmlrpc.php prefix
-			xml_rpc_validator_logIO("O", "The validator will start the XML-RPC discovery process by using the URL '". $this->site_URL."' as base URL.");
-			$client = new wp_xmlrpc_client( rtrim($this->site_URL,' /').'/xmlrpc.php', false, $this->user_agent );
-			xml_rpc_validator_logIO("O", "The validator is going to the test following URL: ". $client->URL . ' by doing the XML-RPC call system.listMethods on it.');
-			if( ! empty( $this->HTTP_auth_user_login ) ) {
-				$client->setHTTPCredential($this->HTTP_auth_user_login, $this->HTTP_auth_user_pass);
-			}
-			$xmlArray = $client->open('system.listMethods', '');
-			
-			if( is_wp_error( $xmlArray ) ) {
-				xml_rpc_validator_logIO("O", "The validator hasn't found the XML-RPC Endpoint at the URL: " . $client->URL );
-				//start the discovery process
-				$RSD_link = $this->find_rsd_document_url( );
-				if( ! is_wp_error( $RSD_link ) ) {
-					$discoverResult = $this->findXMLRPCEndpointFromRSDlink($RSD_link);
-					if( is_wp_error( $discoverResult ) ) {
-						return $discoverResult;
-					} else {
-						$this->xmlrpc_endpoint_URL = $discoverResult;
-					}
-				} else {
+			xml_rpc_validator_logIO( 'O', "The validator will start the XML-RPC discovery process by using the URL '" . $this->site_URL . "' as base URL." );
+			$guess  = rtrim( $this->site_URL, ' /' ) . '/xmlrpc.php';
+			$client = $this->new_client( $guess );
+			xml_rpc_validator_logIO( 'O', 'The validator is going to the test following URL: ' . $guess . ' by doing the XML-RPC call system.listMethods on it.' );
+			$xmlArray = $client->open( 'system.listMethods', '' );
+
+			if ( is_wp_error( $xmlArray ) ) {
+				xml_rpc_validator_logIO( 'O', "The validator hasn't found the XML-RPC Endpoint at the URL: " . $guess );
+				$RSD_link = $this->find_rsd_document_url();
+				if ( is_wp_error( $RSD_link ) ) {
 					return $RSD_link;
 				}
+				$discoverResult = $this->findXMLRPCEndpointFromRSDlink( $RSD_link );
+				if ( is_wp_error( $discoverResult ) ) {
+					return $discoverResult;
+				}
+				$this->xmlrpc_endpoint_URL = $discoverResult;
 			} else {
-				// found the xmlrpc endpoint at the first tentative!!! hurraaa!
-				xml_rpc_validator_logIO("O", "The validator has found the XML-RPC Endpoint at the URL: " . $client->URL );
-				$this->xmlrpc_endpoint_URL = rtrim($this->site_URL,' /').'/xmlrpc.php' ;
+				xml_rpc_validator_logIO( 'O', 'The validator has found the XML-RPC Endpoint at the URL: ' . $guess );
+				$this->xmlrpc_endpoint_URL = $guess;
 			}
 		}
 
-		if( empty( $this->xmlrpc_endpoint_URL ) ) {
-			//never empty. but just in case...
+		if ( empty( $this->xmlrpc_endpoint_URL ) ) {
 			$error_obj = $xml_rpc_validator_errors['NO_XMLRPC_IN_RSD_FOUND'];
 			return new WP_Error( $error_obj['code'], $error_obj['message'] );
 		}
-		
-		xml_rpc_validator_logIO("O", "Checking the available XML-RPC methods available at ".$this->xmlrpc_endpoint_URL);
+
+		xml_rpc_validator_logIO( 'O', 'Checking the available XML-RPC methods available at ' . $this->xmlrpc_endpoint_URL );
 		$allMethodsAreAvailable = $this->checkAvailableMethods();
-		if( is_wp_error( $allMethodsAreAvailable ) ) {
+		if ( is_wp_error( $allMethodsAreAvailable ) ) {
 			return $allMethodsAreAvailable;
 		}
-		
-		xml_rpc_validator_logIO("O", "Starting a dummy XML-RPC call using test/test as credentials");
-		$client = new wp_xmlrpc_client( $this->xmlrpc_endpoint_URL, false, $this->user_agent );
 
-		if( ! empty( $this->HTTP_auth_user_login ) ) {
-			$client->setHTTPCredential($this->HTTP_auth_user_login, $this->HTTP_auth_user_pass);
-		}
-
-		$this->userBlogs = $client->open('wp.getUsersBlogs', 'test', 'test');
-		//xml_rpc_validator_logIO("O", print_r ($this->userBlogs, TRUE));
-		if( is_wp_error( $this->userBlogs ) ) {
-			if($this->userBlogs->get_error_code() != '403')
-			return $this->userBlogs;
-		}
-
-		xml_rpc_validator_logIO("O", "Dummy call finished");
+		// No sign-in attempt here: any XML-RPC login, even with empty credentials,
+		// can be recorded as a failed login (for example on sites that use
+		// Application Passwords). Authentication is tested in step 2 with the
+		// user's own credentials.
 		return $this->xmlrpc_endpoint_URL;
 	}
 
 	/*
-	 * find the RSD endpoint URL in the header
+	 * Find the RSD document URL in the site's HTML <head>.
 	 */
 	private function find_rsd_document_url() {
 		global $xml_rpc_validator_errors;
 		$rsdURL = null;
-		xml_rpc_validator_logIO("O", "The validator is downloading the HTML page from " .$this->site_URL);
-		xml_rpc_validator_logIO("O", "NOTE: WordPress sites normally include an RSD (Really Simple Discovery) link in their HTML <head> section, even if XML-RPC is later blocked by security plugins.");
-		//download the HTML code
-		$headers = array( 'Accept' => 'text/html');
-		$response = $this->downloadContent($this->site_URL, $headers);
-		if( is_wp_error( $response ) ) {
+		xml_rpc_validator_logIO( 'O', 'The validator is downloading the HTML page from ' . $this->site_URL );
+		xml_rpc_validator_logIO( 'O', 'NOTE: WordPress sites normally include an RSD (Really Simple Discovery) link in their HTML <head> section, even if XML-RPC is later blocked by security plugins.' );
+
+		$response = $this->downloadContent( $this->site_URL, array( 'Accept' => 'text/html' ) );
+		if ( is_wp_error( $response ) ) {
 			return $response;
-		} else {
-			xml_rpc_validator_logIO("O", "Parsing the HTML response document trying to match the RSD Endpoint declaration...");
-			xml_rpc_validator_logIO("O", "Looking for: <link rel=\"EditURI\" type=\"application/rsd+xml\" title=\"RSD\" href=\"...\"> in HTML <head>");
-			//find the RSD endpoint URL
-			$match = array();
-			$dom = new DOMDocument();
-			@$dom->loadHTML($response['body']);
-			$xpath = new DOMXPath($dom);
-			$hrefs = $xpath->evaluate('/html/head/link[@rel = "EditURI" and @type="application/rsd+xml" and @title="RSD"]');
-			for ($i = 0; $i < $hrefs->length; $i++) {
-				$href = $hrefs->item($i);
-				$rsdURL = $href->getAttribute('href');
+		}
+		$page_url = '' !== $this->last_url ? $this->last_url : $this->site_URL;
+		$body     = (string) wp_remote_retrieve_body( $response );
+
+		if ( '' !== trim( $body ) ) {
+			xml_rpc_validator_logIO( 'O', 'Parsing the HTML response document trying to match the RSD Endpoint declaration...' );
+			xml_rpc_validator_logIO( 'O', 'Looking for: <link rel="EditURI" type="application/rsd+xml" title="RSD" href="..."> in HTML <head>' );
+			$previous = libxml_use_internal_errors( true );
+			try {
+				$dom = new DOMDocument();
+				$dom->loadHTML( $body, LIBXML_NONET );
+				$xpath = new DOMXPath( $dom );
+				$hrefs = $xpath->evaluate( '/html/head/link[@rel = "EditURI" and @type="application/rsd+xml" and @title="RSD"]' );
+				if ( $hrefs instanceof DOMNodeList ) {
+					foreach ( $hrefs as $href ) {
+						$rsdURL = $href->getAttribute( 'href' );
+					}
+				}
+			} catch ( Throwable $e ) {
+				$rsdURL = null;
+			} finally {
+				libxml_clear_errors();
+				libxml_use_internal_errors( $previous );
 			}
 		}
 
-		if(!isset($rsdURL)){
+		$rsdURL = is_string( $rsdURL ) ? trim( $rsdURL ) : '';
+		if ( '' === $rsdURL || strlen( $rsdURL ) > 2048 ) {
 			$error_obj = $xml_rpc_validator_errors['NO_RSD_FOUND'];
-			xml_rpc_validator_logIO("O", "RSD document link NOT found in HTML! The site may have security plugins that remove RSD references.");
+			xml_rpc_validator_logIO( 'O', 'RSD document link NOT found in HTML! The site may have security plugins that remove RSD references.' );
 			return new WP_Error( $error_obj['code'], $error_obj['message'] );
 		}
+		$rsdURL = xml_rpc_validator_make_absolute_url( $rsdURL, $page_url );
 
-		xml_rpc_validator_logIO("O", "RSD link found in HTML (this is normal for WordPress): ". print_r ($rsdURL, TRUE));
-		xml_rpc_validator_logIO("O", "IMPORTANT: Finding the RSD link doesn't mean XML-RPC is actually accessible - we'll verify next...");
-
+		xml_rpc_validator_logIO( 'O', 'RSD link found in HTML (this is normal for WordPress): ' . $rsdURL );
+		xml_rpc_validator_logIO( 'O', "IMPORTANT: Finding the RSD link doesn't mean XML-RPC is actually accessible - we'll verify next..." );
 		return $rsdURL;
 	}
 
-	private function findXMLRPCEndpointFromRSDlink($rsdURL) {
+	private function findXMLRPCEndpointFromRSDlink( $rsdURL ) {
 		global $xml_rpc_validator_errors;
-		xml_rpc_validator_logIO("O", "Attempting to download RSD document from: ".$rsdURL);
-		xml_rpc_validator_logIO("O", "The RSD document should contain the actual XML-RPC endpoint URL.");
+		xml_rpc_validator_logIO( 'O', 'Attempting to download RSD document from: ' . $rsdURL );
+		xml_rpc_validator_logIO( 'O', 'The RSD document should contain the actual XML-RPC endpoint URL.' );
 		$xmlrpcURL = null;
-		$headers = array( 'Accept' => 'text/xml');
-		$response = $this->downloadContent($rsdURL, $headers);
-		if( is_wp_error( $response ) ) {
-			xml_rpc_validator_logIO("O", "Failed to retrieve RSD document - endpoint may be blocked");
+
+		$response = $this->downloadContent( $rsdURL, array( 'Accept' => 'text/xml' ) );
+		if ( is_wp_error( $response ) ) {
+			xml_rpc_validator_logIO( 'O', 'Failed to retrieve RSD document - endpoint may be blocked' );
 			return $response;
-		} else {
-			// Check content type
-			$content_type = isset($response['headers']['content-type']) ? $response['headers']['content-type'] : '';
-			if ( stripos($content_type, 'text/xml') === false && stripos($content_type, 'application/xml') === false && stripos($content_type, 'application/rsd+xml') === false ) {
-				xml_rpc_validator_logIO("O", "WARNING: RSD endpoint returned non-XML content type: " . $content_type);
-				$error_obj = $xml_rpc_validator_errors['MALFORMED_RSD'];
-				return new WP_Error( $error_obj['code'], 'RSD endpoint is blocked or redirected. Expected XML but got: ' . $content_type );
-			}
+		}
+		$rsd_final_url = '' !== $this->last_url ? $this->last_url : $rsdURL;
 
-			if(empty($response['body'])){
-				$error_obj = $xml_rpc_validator_errors['EMPTY_RSD'];
-				return new WP_Error( $error_obj['code'], $error_obj['message'] );
-			} else {
-				//check the first character
-				if($response['body'][0] !== '<') {
-					$error_obj = $xml_rpc_validator_errors['MALFORMED_RSD'];
-					xml_rpc_validator_logIO("O", "RSD response doesn't start with '<' - likely blocked or redirected");
-					return new WP_Error( $error_obj['code'], $error_obj['message'] );
-				}
-			}
-
-			//find the XMLRPC endpoint URL
-			xml_rpc_validator_logIO("O", "Parsing the RSD XML document for WordPress API endpoint...");
-			$match = array();
-			$dom = new DOMDocument();
-			@$dom->loadXML($response['body']);
-			$xpath = new DOMXPath($dom);
-			$xpath->registerNamespace("lib", "http://archipelago.phrasewise.com/rsd");
-			$hrefs = $xpath->evaluate('/lib:rsd/lib:service/lib:apis/lib:api[@name = "WordPress"]');
-			for ($i = 0; $i < $hrefs->length; $i++) {
-				$href = $hrefs->item($i);
-				$xmlrpcURL = $href->getAttribute('apiLink');
-			}
+		$content_type = xml_rpc_validator_header_value( $response, 'content-type' );
+		if ( false === stripos( $content_type, 'text/xml' ) && false === stripos( $content_type, 'application/xml' ) && false === stripos( $content_type, 'application/rsd+xml' ) ) {
+			xml_rpc_validator_logIO( 'O', 'WARNING: RSD endpoint returned non-XML content type: ' . $content_type );
+			$error_obj = $xml_rpc_validator_errors['MALFORMED_RSD'];
+			return new WP_Error( $error_obj['code'], 'RSD endpoint is blocked or redirected. Expected XML but got: ' . $content_type );
 		}
 
-		if(!isset($xmlrpcURL)){
-			$error_obj = $xml_rpc_validator_errors['NO_XMLRPC_IN_RSD_FOUND'];
-			xml_rpc_validator_logIO("O", "No XML-RPC endpoint found in RSD document");
+		$body = (string) wp_remote_retrieve_body( $response );
+		if ( '' === trim( $body ) ) {
+			$error_obj = $xml_rpc_validator_errors['EMPTY_RSD'];
 			return new WP_Error( $error_obj['code'], $error_obj['message'] );
 		}
-		xml_rpc_validator_logIO("O", "XML-RPC endpoint URL found in RSD: ". print_r ($xmlrpcURL, TRUE));
-		xml_rpc_validator_logIO("O", "Next step: Verifying if this endpoint is actually accessible...");
+		if ( '<' !== $body[0] ) {
+			$error_obj = $xml_rpc_validator_errors['MALFORMED_RSD'];
+			xml_rpc_validator_logIO( 'O', "RSD response doesn't start with '<' - likely blocked or redirected" );
+			return new WP_Error( $error_obj['code'], $error_obj['message'] );
+		}
+		// A genuine RSD document is plain UTF-8 without a DTD. Refuse anything else
+		// before parsing: entity references in attributes are expanded outside
+		// PHP's memory limit, and UTF-16 would hide a DTD from a byte search.
+		if ( ! xml_rpc_validator_xml_is_plain( $body ) ) {
+			xml_rpc_validator_logIO(
+				'O',
+				xml_rpc_validator_xml_is_plain( $body, false )
+					? 'The RSD document declares a character encoding that could hide markup from the safety checks (only UTF-8 and other ASCII-compatible encodings are accepted). Refusing to parse it.'
+					: 'The RSD document contains a document type declaration (DTD) or control characters, which a WordPress RSD document never has. Refusing to parse it.'
+			);
+			$error_obj = $xml_rpc_validator_errors['MALFORMED_RSD'];
+			return new WP_Error( $error_obj['code'], __( 'The RSD document contains a document type declaration (DTD), which is not allowed.' ) );
+		}
+
+		xml_rpc_validator_logIO( 'O', 'Parsing the RSD XML document for WordPress API endpoint...' );
+		$previous = libxml_use_internal_errors( true );
+		try {
+			$dom = new DOMDocument();
+			if ( $dom->loadXML( $body, LIBXML_NONET ) && null === $dom->doctype ) {
+				$xpath = new DOMXPath( $dom );
+				$xpath->registerNamespace( 'lib', 'http://archipelago.phrasewise.com/rsd' );
+				$hrefs = $xpath->evaluate( '/lib:rsd/lib:service/lib:apis/lib:api[@name = "WordPress"]' );
+				if ( $hrefs instanceof DOMNodeList ) {
+					foreach ( $hrefs as $href ) {
+						$xmlrpcURL = $href->getAttribute( 'apiLink' );
+					}
+				}
+			}
+		} catch ( Throwable $e ) {
+			$xmlrpcURL = null;
+		} finally {
+			libxml_clear_errors();
+			libxml_use_internal_errors( $previous );
+		}
+
+		$xmlrpcURL = is_string( $xmlrpcURL ) ? trim( $xmlrpcURL ) : '';
+		if ( '' === $xmlrpcURL || strlen( $xmlrpcURL ) > 2048 ) {
+			$error_obj = $xml_rpc_validator_errors['NO_XMLRPC_IN_RSD_FOUND'];
+			xml_rpc_validator_logIO( 'O', 'No XML-RPC endpoint found in RSD document' );
+			return new WP_Error( $error_obj['code'], $error_obj['message'] );
+		}
+		$xmlrpcURL = xml_rpc_validator_make_absolute_url( $xmlrpcURL, $rsd_final_url );
+		xml_rpc_validator_logIO( 'O', 'XML-RPC endpoint URL found in RSD: ' . $xmlrpcURL );
+		xml_rpc_validator_logIO( 'O', 'Next step: Verifying if this endpoint is actually accessible...' );
 		return $xmlrpcURL;
 	}
 
-	private function downloadContent($URL, $args = array()) {
-		global $xml_rpc_validator_errors, $xml_rpc_validator_utils;
+	/**
+	 * GET a page, following up to 3 redirects. Every hop is checked and pinned by
+	 * XML_RPC_Validator_HTTP; Basic credentials only go to the site the user
+	 * entered; https-to-http downgrades are refused.
+	 */
+	private function downloadContent( $URL, $args = array() ) {
+		$this->last_url = '';
+		xml_rpc_validator_logIO( 'I', 'Doing a simple HTTP GET request on the following URL ' . $URL );
 
-		// SSRF guard: refuse to fetch internal/reserved network addresses.
-		$safe = xml_rpc_validator_is_safe_url( $URL );
-		if ( is_wp_error( $safe ) ) {
-			xml_rpc_validator_logIO("O", "Refusing to fetch a disallowed URL: ".$URL);
-			return $safe;
-		}
-
-		xml_rpc_validator_logIO("I", 'Doing a simple HTTP GET request on the following URL '.$URL);
-
-		$headers = array();
-		$headers['User-Agent']	= $this->user_agent;
-		if(! empty($this->HTTP_auth_user_login)) {
-			$basic = base64_encode($this->HTTP_auth_user_login.':'.$this->HTTP_auth_user_pass);
-			$xml_rpc_validator_utils->add_sensitive($this->HTTP_auth_user_pass);
-			$xml_rpc_validator_utils->add_sensitive($basic); // scrub the encoded blob from any request-array dump
-			xml_rpc_validator_logIO("I", "HTTP Basic auth enabled for user '".$this->HTTP_auth_user_login."' (password hidden)");
-			$headers['Authorization'] = 'Basic '.$basic;
-		}
-
-		$r = wp_parse_args($headers, $args);
-
-		xml_rpc_validator_logIO("I", "HTTP Request: ". print_r ($r, TRUE));
-
-		$request = new WP_Http;
-		$requestParameter = array(
-			'headers'             => $r,
-			'timeout'             => REQUEST_HTTP_TIMEOUT,
-			'redirection'         => 0, // follow redirects manually so every hop is re-validated (WP's own redirect guard does NOT block 169.254.0.0/16)
-			'reject_unsafe_urls'  => true,
-			'limit_response_size' => REQUEST_MAX_RESPONSE_BYTES,
-		);
-
-		$current_url = $URL;
-		$max_hops    = 3;
+		$extra_headers = is_array( $args ) ? $args : array();
+		$current       = (string) $URL;
+		$max_hops      = 3;
 		for ( $hop = 0; ; $hop++ ) {
-			$response = $request->request( $current_url, $requestParameter );
+			$headers = array_merge( $extra_headers, array( 'User-Agent' => $this->user_agent ) );
+			$auth    = $this->basic_auth_header_for( $current );
+			if ( $auth ) {
+				$headers['Authorization'] = $auth;
+			}
+			xml_rpc_validator_logIO( 'I', "HTTP request headers:\n" . xml_rpc_validator_format_headers( $headers ) );
+
+			$response = XML_RPC_Validator_HTTP::request(
+				$current,
+				array(
+					'method'  => 'GET',
+					'headers' => $headers,
+				)
+			);
 			if ( is_wp_error( $response ) ) {
+				xml_rpc_validator_logIO( 'O', 'Request failed: ' . $response->get_error_message() );
 				return $response;
 			}
-			$code     = isset( $response['response']['code'] ) ? (int) $response['response']['code'] : 0;
-			$location = isset( $response['headers']['location'] ) ? $response['headers']['location'] : '';
+
+			$code     = (int) wp_remote_retrieve_response_code( $response );
+			$location = xml_rpc_validator_header_value( $response, 'location' );
 			if ( $code >= 300 && $code < 400 && '' !== $location && $hop < $max_hops ) {
-				// Resolve a possibly-relative Location against the current URL, then re-check it.
-				$location = xml_rpc_validator_make_absolute_url( $location, $current_url );
-				$safe = xml_rpc_validator_is_safe_url( $location );
-				if ( is_wp_error( $safe ) ) {
-					xml_rpc_validator_logIO("O", "Refusing to follow a redirect to a disallowed URL: ".$location);
-					return $safe;
+				$next = xml_rpc_validator_make_absolute_url( $location, $current );
+				if ( 'https' === strtolower( (string) wp_parse_url( $current, PHP_URL_SCHEME ) ) && 'http' === strtolower( (string) wp_parse_url( $next, PHP_URL_SCHEME ) ) ) {
+					xml_rpc_validator_logIO( 'O', 'Refusing to follow a redirect from HTTPS to plain HTTP: ' . $next );
+					return new WP_Error( 'insecure_redirect', __( 'The site redirected from HTTPS to plain HTTP, which the validator does not follow.' ) );
 				}
-				xml_rpc_validator_logIO("O", "Following redirect (".$code.") to ".$location);
-				$current_url = $location;
+				xml_rpc_validator_logIO( 'O', 'Following redirect (' . $code . ') to ' . $next );
+				$current = $next;
 				continue;
 			}
 			break;
 		}
-			
-		/*
-		xml_rpc_validator_logIO("O", "Start logging of the HTTP Response");
-		foreach ($response as $tmpResponseitemKey => $tmpResponseitemValue ) {
-			if($tmpResponseitemKey !== 'body')
-				xml_rpc_validator_logIO("O", $tmpResponseitemKey.' -> ' .print_r ($tmpResponseitemValue, TRUE) );
-			else
-			xml_rpc_validator_logIO("O", 'body -> skipped... ');
-		}
-		xml_rpc_validator_logIO("O", "End logging of the HTTP Response");
-		*/
-		
-		// Handle error here.
-		if( is_wp_error( $response ) ) {
-			return $response;
-		} 
-		
-		xml_rpc_validator_logIO("O", "HTTP Response Headers: " .print_r ($response['headers'], TRUE));
-		xml_rpc_validator_logIO("O", "HTTP Response Codes: " .print_r ($response['response'], TRUE));
-		
-		// Check for redirect headers even with 200 status
-		if ( isset($response['headers']['refresh']) || isset($response['headers']['location']) ) {
-			xml_rpc_validator_logIO("O", "WARNING: Server returned redirect headers - content may not be authentic");
+		$this->last_url = $current;
+
+		xml_rpc_validator_logIO( 'O', "HTTP Response Headers:\n" . xml_rpc_validator_format_headers( wp_remote_retrieve_headers( $response ) ) );
+		xml_rpc_validator_logIO( 'O', 'HTTP Response Code: ' . $code . ' ' . wp_remote_retrieve_response_message( $response ) );
+
+		if ( '' !== xml_rpc_validator_header_value( $response, 'refresh' ) || '' !== xml_rpc_validator_header_value( $response, 'location' ) ) {
+			xml_rpc_validator_logIO( 'O', 'WARNING: Server returned redirect headers - content may not be authentic' );
 		}
 
-		if ( strcmp( $response['response']['code'], '200' ) != 0 ) {
-			// The HTTP reason phrase comes from the remote server: escape it before it becomes an error message.
-			return  new WP_Error($response['response']['code'], esc_html($response['response']['message']));
-		} else {
-			return $response;
+		if ( 200 !== $code ) {
+			return new WP_Error( $code ? $code : 'http_error', (string) wp_remote_retrieve_response_message( $response ) );
 		}
+		return $response;
 	}
 
-
-	private function  checkAvailableMethods() {
+	private function checkAvailableMethods() {
 		global $xml_rpc_validator_errors;
-		
-		$client = new wp_xmlrpc_client($this->xmlrpc_endpoint_URL, false, $this->user_agent );
 
-		if(! empty($this->HTTP_auth_user_login)) {
-			$client->setHTTPCredential($this->HTTP_auth_user_login, $this->HTTP_auth_user_pass);
-		}
-
-		xml_rpc_validator_logIO("O", "Retrieving the XML-RPC methods list (system.listMethods)");
-
-		$xmlArray = $client->open('system.listMethods', '');
-		if( is_wp_error( $xmlArray ) ) {
+		xml_rpc_validator_logIO( 'O', 'Retrieving the XML-RPC methods list (system.listMethods)' );
+		$xmlArray = $this->new_client( $this->xmlrpc_endpoint_URL )->open( 'system.listMethods', '' );
+		if ( is_wp_error( $xmlArray ) ) {
 			return $xmlArray;
-		} else {
+		}
+		if ( ! is_array( $xmlArray ) ) {
+			$error_obj = $xml_rpc_validator_errors['XMLRPC_RESPONSE_MALFORMED_2'];
+			return new WP_Error( $error_obj['code'], $error_obj['message'], 'system.listMethods did not return a list of methods.' );
+		}
+		$methods = array_filter( $xmlArray, 'is_string' );
 
-		// validate xmlrpc methods
-			$standardCall = array('wp.getUsersBlogs', 'wp.getPage', 'wp.getCommentStatusList', 'wp.newComment',
-			'wp.editComment', 'wp.deleteComment', 'wp.getComments',	'wp.getComment', 'wp.setOptions',
+		$standardCall = array(
+			'wp.getUsersBlogs', 'wp.getPage', 'wp.getCommentStatusList', 'wp.newComment',
+			'wp.editComment', 'wp.deleteComment', 'wp.getComments', 'wp.getComment', 'wp.setOptions',
 			'wp.getOptions', 'wp.getPageTemplates', 'wp.getPageStatusList', 'wp.getPostStatusList',
 			'wp.getCommentCount', 'wp.uploadFile', 'wp.suggestCategories', 'wp.deleteCategory', 'wp.newCategory',
 			'wp.getTags', 'wp.getCategories', 'wp.getAuthors', 'wp.getPageList', 'wp.editPage', 'wp.deletePage',
@@ -859,257 +1606,263 @@ class Blog_Validator {
 			'metaWeblog.deletePost', 'metaWeblog.newMediaObject', 'metaWeblog.getCategories',
 			'metaWeblog.getRecentPosts', 'metaWeblog.getPost', 'metaWeblog.editPost', 'metaWeblog.newPost',
 			'blogger.deletePost', 'blogger.editPost', 'blogger.newPost',
-			'blogger.getRecentPosts', 'blogger.getPost', 'blogger.getUserInfo', 'blogger.getUsersBlogs');
+			'blogger.getRecentPosts', 'blogger.getPost', 'blogger.getUserInfo', 'blogger.getUsersBlogs',
+		);
 
-			$result = array_diff($standardCall, $xmlArray); //Returns an array containing all the entries from array1 that are not present in any of the other arrays.
-			if(!empty($result)) {
-				xml_rpc_validator_logIO("O", "The following XML-RPC methods are missing on the server:");
-				xml_rpc_validator_logIO("O", print_r ($result, TRUE));
-			} else 
-				xml_rpc_validator_logIO("O", "All XML-RPC methods are available on the server");
-				
-			if(!empty($result)) {
-				$errorData = '';
-				foreach ($result as $missingMethod) {
-					$errorData.= $missingMethod.' - ';
-				}
-				$error_obj = $xml_rpc_validator_errors['MISSING_XMLRPC_METHODS'];
-				return new WP_Error( $error_obj['code'], $error_obj['message'], $errorData );
-			}
+		$missing = array_diff( $standardCall, $methods );
+		if ( empty( $missing ) ) {
+			xml_rpc_validator_logIO( 'O', 'All XML-RPC methods are available on the server' );
+			return true;
 		}
-		return true;
+		xml_rpc_validator_logIO( 'O', "The following XML-RPC methods are missing on the server:\n" . implode( "\n", $missing ) );
+		$error_obj = $xml_rpc_validator_errors['MISSING_XMLRPC_METHODS'];
+		return new WP_Error( $error_obj['code'], $error_obj['message'], implode( ' - ', $missing ) );
 	}
 
-/**
- * Checks that the WordPress version installed on the remote server is latest version
- * @param array $args Method parameters (The response of wp.getOptions)
- * @return bool|WP_Error 
- */
+	/**
+	 * Checks that the WordPress version installed on the remote server is the latest version.
+	 *
+	 * @param array|WP_Error $args The response of wp.getOptions.
+	 * @return true|WP_Error
+	 */
 	function check_wp_version( $args ) {
 		global $xml_rpc_validator_errors;
+		$error_obj = $xml_rpc_validator_errors['CANNOT_CHECK_WP_VERSION'];
 
-		if(  is_wp_error( $args ) ) {
-			$error_obj = $xml_rpc_validator_errors['CANNOT_CHECK_WP_VERSION'];
+		if ( is_wp_error( $args ) ) {
 			return new WP_Error( $error_obj['code'], $error_obj['message'], 'Can\'t download the site options the latest' );
 		}
-
-		//reads the $args WP version
-		if( !isset( $args['software_version'] ) || !isset( $args['software_version']['value'] )  ) {
-			$error_obj = $xml_rpc_validator_errors['CANNOT_CHECK_WP_VERSION'];
+		if ( ! is_array( $args ) || ! isset( $args['software_version'] ) || ! is_array( $args['software_version'] ) || ! isset( $args['software_version']['value'] ) || ! is_scalar( $args['software_version']['value'] ) ) {
 			return new WP_Error( $error_obj['code'], $error_obj['message'], 'Can\'t read the site WordPress software version' );
 		}
-		$remote_wp_version = $args['software_version']['value'];
+		$remote_wp_version = (string) $args['software_version']['value'];
 
-		//read the latest version of WP
 		$from_api = get_site_transient( 'update_core' );
-		if ( empty($from_api) || !isset( $from_api->updates ) || !is_array( $from_api->updates ) ) {
-			$error_obj = $xml_rpc_validator_errors['CANNOT_CHECK_WP_VERSION'];
+		$latest   = ( is_object( $from_api ) && ! empty( $from_api->updates ) && is_array( $from_api->updates ) ) ? reset( $from_api->updates ) : null;
+		if ( ! is_object( $latest ) || empty( $latest->current ) || ! is_scalar( $latest->current ) ) {
 			return new WP_Error( $error_obj['code'], $error_obj['message'], 'Can\'t read the latest WordPress.org software version' );
 		}
+		$latest_wp_version = (string) $latest->current;
 
-		$updates = $from_api->updates[0];
-		if( ! isset( $updates ) || ! isset( $updates->current ) ) {
-			$error_obj = $xml_rpc_validator_errors['CANNOT_CHECK_WP_VERSION'];
-			return new WP_Error( $error_obj['code'], $error_obj['message'], 'Can\'t read the latest WordPress.org software version' );
+		if ( version_compare( $remote_wp_version, $latest_wp_version, '<' ) ) {
+			$new_version = $xml_rpc_validator_errors['NEW_WP_VERSION_AVAILABLE'];
+			return new WP_Error( $new_version['code'], sprintf( $new_version['message'], xml_rpc_validator_esc( $latest_wp_version ) ), array( 'xrv_local_markup' => true ) );
 		}
-
-		$latest_wp_version = $updates->current;
-		if (version_compare($remote_wp_version, $latest_wp_version,"<")) {
-			$error_obj = $xml_rpc_validator_errors['NEW_WP_VERSION_AVAILABLE'];
-			$msg = sprintf( $error_obj['message'] , $latest_wp_version );
-			return new WP_Error( $error_obj['code'], $msg );
-		}
-
 		return true;
 	}
 }
 
+/* ------------------------------------------------------------------------- *
+ * XML-RPC client
+ * ------------------------------------------------------------------------- */
 
-class wp_xmlrpc_client  {
+class wp_xmlrpc_client {
 
 	var $URL;
-    var $useragent;
-	var $headers;
-    var $response;
-    var $message = false;
-    var $timeout;
-    // Storage place for an error message
-    var $error = false;
+	var $useragent;
+	var $headers = array();
+	var $response;
+	var $message = false;
+	var $timeout;
+	var $error = false;
 
-	//for blogs behind HTTP basic Auth
-	var	$HTTP_auth_user_login;
-	var	$HTTP_auth_user_pass;
+	/** "Basic ..." header value, set only when credentials may go to $URL. */
+	private $basic_header = null;
 
-	function setHTTPCredential ($user, $pass) {
-		$this->HTTP_auth_user_login = $user;
-		$this->HTTP_auth_user_pass = $pass;
+	/** Exact argument values (passwords) to replace in the logged request. */
+	private $secret_args = array();
+
+	function __construct( $URL, $timeout = false, $useragent = false ) {
+		$this->URL       = (string) $URL;
+		$this->timeout   = ( false === $timeout ) ? XMLRPC_VALIDATOR_HTTP_TIMEOUT : $timeout;
+		$this->useragent = ( false === $useragent ) ? XMLRPC_VALIDATOR_USER_AGENT : (string) $useragent;
 	}
 
-	function __construct($URL, $timeout = false, $useragent = false) {
-		$this->URL = $URL;
-		$this->timeout = $timeout;
+	/** Back-compat setter; Blog_Validator decides per URL via set_basic_header(). */
+	function setHTTPCredential( $user, $pass ) {
+		$this->set_basic_header( 'Basic ' . base64_encode( $user . ':' . $pass ) );
+	}
 
-		if ( $timeout === false ) {
-			$this->timeout = REQUEST_HTTP_TIMEOUT;
-		} else
-			$this->timeout = $timeout;
+	function set_basic_header( $value ) {
+		$this->basic_header = $value ? (string) $value : null;
+	}
 
-		if ( $useragent === false ) {
-			$this->useragent = USER_AGENT;
-		} else
-			$this->useragent = $useragent;
+	function set_secrets( $secrets ) {
+		$this->secret_args = is_array( $secrets ) ? $secrets : array();
 	}
 
 	function open() {
-		global $xml_rpc_validator_errors, $xml_rpc_validator_utils;
+		global $xml_rpc_validator_errors;
 
-		// SSRF guard: refuse to POST to internal/reserved network addresses.
-		$safe = xml_rpc_validator_is_safe_url( $this->URL );
-		if ( is_wp_error( $safe ) ) {
-			xml_rpc_validator_logIO("O", "Refusing to contact a disallowed XML-RPC endpoint: ".$this->URL);
-			$this->error = $safe;
+		$args   = func_get_args();
+		$method = (string) array_shift( $args );
+		if ( ! preg_match( '/^[A-Za-z0-9_.]+$/', $method ) ) {
+			$this->error = new WP_Error( 'invalid_method', __( 'Invalid XML-RPC method name.' ) );
 			return $this->error;
 		}
 
-		$args = func_get_args();
-		$method = array_shift($args);
-		$request = new IXR_Request($method, $args);
-		$length = $request->getLength();
-		$xml = $request->getXml();
+		$request = new IXR_Request( $method, $args );
+		$xml     = $request->getXml();
 
-		$this->headers['Content-Type']	= 'text/xml';
-		$this->headers['User-Agent']	= $this->useragent;
-		$this->headers['Content-Length']= $length;
-		$this->headers['Accept'] = '*/*';
-
-		if(! empty($this->HTTP_auth_user_login)) {
-			$basic = base64_encode($this->HTTP_auth_user_login.':'.$this->HTTP_auth_user_pass);
-			$xml_rpc_validator_utils->add_sensitive($this->HTTP_auth_user_pass);
-			$xml_rpc_validator_utils->add_sensitive($basic); // scrub the encoded blob from any header dump
-			xml_rpc_validator_logIO("I", "HTTP Basic auth enabled for user '".$this->HTTP_auth_user_login."' (password hidden)");
-			$this->headers['Authorization'] = 'Basic '.$basic;
+		$this->headers = array(
+			'Content-Type' => 'text/xml',
+			'User-Agent'   => $this->useragent,
+			'Accept'       => '*/*',
+		);
+		if ( $this->basic_header ) {
+			$this->headers['Authorization'] = $this->basic_header;
 		}
 
-		$requestParameter = array('headers' => $this->headers);
-		$requestParameter['method'] = 'POST';
-		$requestParameter['body'] = $xml;
-		$requestParameter['timeout'] = REQUEST_HTTP_TIMEOUT;
-		$requestParameter['redirection'] = 0; // an xmlrpc.php POST should never be redirected
-		$requestParameter['reject_unsafe_urls'] = true;
-		$requestParameter['limit_response_size'] = REQUEST_MAX_RESPONSE_BYTES;
+		xml_rpc_validator_logIO( 'I', "HTTP request headers:\n" . xml_rpc_validator_format_headers( $this->headers ) );
+		xml_rpc_validator_logIO( 'I', 'XML-RPC Request: ' . $method );
+		if ( 'metaWeblog.newMediaObject' === $method ) {
+			xml_rpc_validator_logIO( 'I', '[request body omitted: it carries the test image]' );
+		} else {
+			// Log a copy of the request built with the passwords replaced, rather
+			// than scrubbing the encoded XML afterwards.
+			$log_args = array();
+			foreach ( $args as $arg ) {
+				$log_args[] = ( is_string( $arg ) && '' !== $arg && in_array( $arg, $this->secret_args, true ) ) ? '[REDACTED]' : $arg;
+			}
+			$log_request = new IXR_Request( $method, $log_args );
+			xml_rpc_validator_logXML( 'I', $log_request->getXml() );
+		}
 
-		xml_rpc_validator_logIO("I", "HTTP Request headers: ". print_r ( $this->headers, TRUE));
+		$this->response = XML_RPC_Validator_HTTP::request(
+			$this->URL,
+			array(
+				'method'  => 'POST',
+				'headers' => $this->headers,
+				'body'    => $xml,
+			)
+		);
 
-		xml_rpc_validator_logIO("I", "XML-RPC Request: ");
-		if ( strpos($method, 'metaWeblog.newMediaObject') === false ) //do not log the whole picture upload request document
-			xml_rpc_validator_logXML("I", $xml);
-		else
-			xml_rpc_validator_logXML("I", substr($xml, 0, 100) );
-
-		$xmlrpc_request = new WP_Http;
-		$this->response = $xmlrpc_request->request( $this->URL, $requestParameter);
-
-		//xml_rpc_validator_logIO("O", "RAW response:     ". print_r ($this->response, TRUE));
-
-		// Handle error here.
-		if( is_wp_error( $this->response ) ) {
+		if ( is_wp_error( $this->response ) ) {
+			xml_rpc_validator_logIO( 'O', 'Request failed: ' . $this->response->get_error_message() );
+			$this->error = $this->response;
 			return $this->response;
 		}
 
-		xml_rpc_validator_logIO("O", "Response details below ->");
-		xml_rpc_validator_logIO("O", "HTTP Response code: ". print_r ($this->response['response']['code']. ' - '. $this->response['response']['message'], TRUE));
-		xml_rpc_validator_logIO("O", "HTTP Response headers: ". print_r ( $this->response['headers'], TRUE));
+		$code   = (int) wp_remote_retrieve_response_code( $this->response );
+		$reason = (string) wp_remote_retrieve_response_message( $this->response );
+		xml_rpc_validator_logIO( 'O', 'Response details below ->' );
+		xml_rpc_validator_logIO( 'O', 'HTTP Response code: ' . $code . ' - ' . $reason );
+		xml_rpc_validator_logIO( 'O', "HTTP Response headers:\n" . xml_rpc_validator_format_headers( wp_remote_retrieve_headers( $this->response ) ) );
 
-		// Check if response code is 200
-		if ( strcmp($this->response['response']['code'], '200') != 0 ) {
-			// Remote HTTP reason phrase -- escape before surfacing it as an error message.
-			return new WP_Error($this->response['response']['code'], esc_html($this->response['response']['message']));
+		if ( 200 !== $code ) {
+			$this->error = new WP_Error( $code ? $code : 'http_error', $reason );
+			return $this->error;
 		}
 
-		// Validate Content-Type for XML-RPC responses
-		$content_type = isset($this->response['headers']['content-type']) ? $this->response['headers']['content-type'] : '';
-		if ( stripos($content_type, 'text/xml') === false && stripos($content_type, 'application/xml') === false ) {
-			xml_rpc_validator_logIO("O", "WARNING: Expected XML content but received Content-Type: " . $content_type);
-			// $content_type is a remote header value; escape it before it reaches the error table.
-			return new WP_Error('invalid_content_type', 'Server did not return XML content. Received: ' . esc_html($content_type) . '. The XML-RPC endpoint may be blocked or redirected.');
-		}
-		
-		// Check for redirect headers even with 200 status
-		if ( isset($this->response['headers']['refresh']) || isset($this->response['headers']['location']) ) {
-			xml_rpc_validator_logIO("O", "WARNING: Server returned redirect headers with 200 status - endpoint is likely blocked");
-			return new WP_Error('blocked_xmlrpc', 'XML-RPC endpoint appears to be blocked or redirected by server security.');
+		// Validate Content-Type for XML-RPC responses.
+		$content_type = xml_rpc_validator_header_value( $this->response, 'content-type' );
+		if ( false === stripos( $content_type, 'text/xml' ) && false === stripos( $content_type, 'application/xml' ) ) {
+			xml_rpc_validator_logIO( 'O', 'WARNING: Expected XML content but received Content-Type: ' . $content_type );
+			$this->error = new WP_Error( 'invalid_content_type', 'Server did not return XML content. Received: ' . $content_type . '. The XML-RPC endpoint may be blocked or redirected.' );
+			return $this->error;
 		}
 
-		xml_rpc_validator_logIO("O", "HTTP Response Body:", TRUE);
-		$contents = trim($this->response['body']);
-		xml_rpc_validator_logXML("O", $contents);
+		// Redirect headers on a 200 usually mean a security layer answered.
+		if ( '' !== xml_rpc_validator_header_value( $this->response, 'refresh' ) || '' !== xml_rpc_validator_header_value( $this->response, 'location' ) ) {
+			xml_rpc_validator_logIO( 'O', 'WARNING: Server returned redirect headers with 200 status - endpoint is likely blocked' );
+			$this->error = new WP_Error( 'blocked_xmlrpc', 'XML-RPC endpoint appears to be blocked or redirected by server security.' );
+			return $this->error;
+		}
 
-		if(empty($contents)){
-			$error_obj = $xml_rpc_validator_errors['XMLRPC_RESPONSE_EMPTY'];
+		xml_rpc_validator_logIO( 'O', 'HTTP Response Body:' );
+		$contents = trim( (string) wp_remote_retrieve_body( $this->response ) );
+		xml_rpc_validator_logXML( 'O', $contents );
+
+		if ( '' === $contents ) {
+			$error_obj   = $xml_rpc_validator_errors['XMLRPC_RESPONSE_EMPTY'];
 			$this->error = new WP_Error( $error_obj['code'], $error_obj['message'] );
 			return $this->error;
-		} else {
-			//check the first character
-			if($contents[0] !== '<') {
-				$error_obj = $xml_rpc_validator_errors['XMLRPC_RESPONSE_MALFORMED_1'];
-				$this->error = new WP_Error( $error_obj['code'], $error_obj['message'] );
-				return $this->error;
+		}
+		if ( '<' !== $contents[0] ) {
+			$error_obj   = $xml_rpc_validator_errors['XMLRPC_RESPONSE_MALFORMED_1'];
+			$this->error = new WP_Error( $error_obj['code'], $error_obj['message'] );
+			return $this->error;
+		}
+		if ( true !== $this->check_UTF8( $contents ) ) {
+			$error_obj   = $xml_rpc_validator_errors['XMLRPC_RESPONSE_CONTAINS_INVALID_CHARACTERS'];
+			$this->error = new WP_Error( $error_obj['code'], $error_obj['message'] );
+			return $this->error;
+		}
+
+		$malformed = $xml_rpc_validator_errors['XMLRPC_RESPONSE_MALFORMED_2'];
+		// The shared pre-parse rule: no DTD, no control characters, nothing before
+		// the first "<". The declared encoding is not checked here: WordPress's
+		// parser strips the declaration, and the bytes were checked as UTF-8 above,
+		// so sites with any blog_charset still pass.
+		if ( ! xml_rpc_validator_xml_is_plain( $contents, false ) ) {
+			$this->error = new WP_Error( $malformed['code'], $malformed['message'], 'The response contains a document type declaration (<!DOCTYPE or <!ENTITY>), which a WordPress XML-RPC response never has.' );
+			return $this->error;
+		}
+		try {
+			$this->message = new IXR_Message( $contents );
+			$parsed        = $this->message->parse();
+		} catch ( Throwable $e ) {
+			$parsed = false;
+		}
+		if ( ! $parsed ) {
+			$this->error = new WP_Error( $malformed['code'], $malformed['message'] );
+			return $this->error;
+		}
+
+		if ( 'fault' === $this->message->messageType ) {
+			$fault_code   = $this->message->faultCode;
+			$fault_string = $this->message->faultString;
+			if ( is_int( $fault_code ) || ( is_string( $fault_code ) && preg_match( '/^-?\d{1,9}$/', $fault_code ) ) ) {
+				$code = (int) $fault_code;
+			} elseif ( is_string( $fault_code ) && '' !== $fault_code ) {
+				$code = substr( $fault_code, 0, 64 );
+			} else {
+				$code = 0;
 			}
+			if ( 0 === $code ) {
+				$code = 'xmlrpc_fault';
+			}
+			$message     = is_scalar( $fault_string ) ? (string) $fault_string : '[the server sent a fault message that is not text]';
+			$this->error = new WP_Error( $code, $message );
+			return $this->error;
 		}
 
-		//check the characters within the response		
-		if ( $this->check_UTF8( $contents ) !== true ) {
-			$error_obj = $xml_rpc_validator_errors['XMLRPC_RESPONSE_CONTAINS_INVALID_CHARACTERS'];
-			$this->error = new WP_Error( $error_obj['code'], $error_obj['message'] );
-			return $this->error;
-		}
-		
-		// Now parse what we've got back
-		$this->message = new IXR_Message($contents);
-		if (!$this->message->parse()) {
-			// XML error
-			$error_obj = $xml_rpc_validator_errors['XMLRPC_RESPONSE_MALFORMED_2'];
-			$this->error = new WP_Error( $error_obj['code'], $error_obj['message'] );
-			return $this->error;
-		}
-		// Is the message a fault?
-		if ($this->message->messageType == 'fault') {
-			// faultString is fully controlled by the remote endpoint: escape it so it
-			// cannot inject markup when printErrors() renders the error table.
-			$this->error = new WP_Error($this->message->faultCode, esc_html($this->message->faultString));
+		if ( ! is_array( $this->message->params ) || ! array_key_exists( 0, $this->message->params ) ) {
+			$this->error = new WP_Error( $malformed['code'], $malformed['message'] );
 			return $this->error;
 		}
 		return $this->message->params[0];
 	}
 
-    function getResponse() {
-        // methodResponses can only have one param - return that
-        return $this->message->params[0];
-    }
-    function isError() {
-        return (is_object($this->error));
-    }
-    function getError() {
-        return $this->error;
-    }
-	private function check_UTF8($textToCheck) {
-	//reject overly long 2 byte sequences, as well as characters above U+10000
-	//C0 control chars invalid in XML 1.0: \x00-\x08, \x0B, \x0C, \x0E-\x1F, \x7F (was \x0E-\x19, missing 0x1A-0x1F)
-	$some_string = preg_match('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]'.
- 	'|[\x00-\x7F][\x80-\xBF]+'.
- 	'|([\xC0\xC1]|[\xF0-\xFF])[\x80-\xBF]*'.
- 	'|[\xC2-\xDF]((?![\x80-\xBF])|[\x80-\xBF]{2,})'.
- 	'|[\xE0-\xEF](([\x80-\xBF](?![\x80-\xBF]))|(?![\x80-\xBF]{2})|[\x80-\xBF]{3,})/S', $textToCheck );
-	if( $some_string == 1 )
-		return false;
-		
-	//reject overly long 3 byte sequences and UTF-16 surrogates
-	$some_string = preg_match('/\xE0[\x80-\x9F][\x80-\xBF]|\xED[\xA0-\xBF][\x80-\xBF]/S', $textToCheck );
-	if($some_string == 1 )
-		return false;
-	
-	return true;
+	function getResponse() {
+		return ( $this->message && isset( $this->message->params[0] ) ) ? $this->message->params[0] : null;
+	}
+
+	function isError() {
+		return is_object( $this->error );
+	}
+
+	function getError() {
+		return $this->error;
+	}
+
+	/**
+	 * True when the response is valid UTF-8 and contains only characters allowed
+	 * in XML 1.0 (emoji and other characters above U+FFFF are allowed).
+	 */
+	private function check_UTF8( $textToCheck ) {
+		if ( ! preg_match( '//u', $textToCheck ) ) {
+			return false; // not valid UTF-8 (includes overlong forms and surrogates)
+		}
+		return ! preg_match( '/[^\x{9}\x{A}\x{D}\x{20}-\x{D7FF}\x{E000}-\x{FFFD}\x{10000}-\x{10FFFF}]/u', $textToCheck );
 	}
 }
-?>
 
+/* ------------------------------------------------------------------------- *
+ * Shared instances (global even if this file is included inside a function)
+ * ------------------------------------------------------------------------- */
+
+global $ua_info, $xml_rpc_validator_utils, $xml_rpc_validator_errors;
+$ua_info                  = new UserAgentInfo();
+$xml_rpc_validator_utils  = new xml_rpc_validator_utils();
+$xml_rpc_validator_errors = $xml_rpc_validator_utils->xml_rpc_validator_errors;
