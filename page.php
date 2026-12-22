@@ -14,6 +14,15 @@ defined( 'ABSPATH' ) || exit;
 global $xml_rpc_validator_utils, $ua_info;
 require_once __DIR__ . '/commons.php';
 
+if ( ! defined( 'DONOTCACHEPAGE' ) ) {
+	define( 'DONOTCACHEPAGE', true ); // pages carry nonces and, after step 1, credentials
+}
+nocache_headers();
+if ( ! headers_sent() ) {
+	// WordPress before 6.8 leaves out no-store for visitors who are not signed in.
+	header( 'Cache-Control: no-cache, no-store, private, must-revalidate, max-age=0' );
+}
+
 // Never act on a request made by a validator: that is how request loops start.
 if ( xml_rpc_validator_loop_detected() ) {
 	status_header( 508, 'Loop Detected' ); // WordPress has no built-in description for 508, and silently skips codes it cannot describe
@@ -22,10 +31,6 @@ if ( xml_rpc_validator_loop_detected() ) {
 	return;
 }
 
-if ( ! defined( 'DONOTCACHEPAGE' ) ) {
-	define( 'DONOTCACHEPAGE', true ); // pages carry nonces and, after step 1, credentials
-}
-nocache_headers();
 send_frame_options_header();
 
 $xrv_is_post = isset( $_SERVER['REQUEST_METHOD'] ) && 'POST' === $_SERVER['REQUEST_METHOD'];
@@ -152,12 +157,14 @@ elseif ( 'check_step1' === $xrv_action ) :
 		}
 	}
 	if ( '' === $error ) {
-		$error = $xrv_gate(
-			array(
-				'check'  => XML_RPC_Validator_Limits::client_key(),
-				'global' => 'all',
-			)
-		);
+		$xrv_limits = array( 'check' => XML_RPC_Validator_Limits::client_key() );
+		// With HTTP Basic credentials this check is also a password attempt on the
+		// site, so it counts against the site's allowance too.
+		if ( '' !== xml_rpc_validator_post( 'enable_401_auth' ) ) {
+			$xrv_limits['target'] = XML_RPC_Validator_Limits::target_key( $unescaped_site_url );
+		}
+		$xrv_limits['global'] = 'all';
+		$error                = $xrv_gate( $xrv_limits );
 	}
 
 	if ( '' !== $error ) :

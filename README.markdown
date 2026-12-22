@@ -53,10 +53,12 @@ host site or third parties, it:
   the `xml_rpc_validator_allow_proxy` filter
 - refuses to run when the request itself comes from a validator (stops request loops)
 - limits each check: 10 s per request, 45 s per step, 2 MB per response, and
-  refuses RSD documents and XML-RPC responses that contain a DTD (or, for RSD,
-  declare an encoding that could hide one, such as UTF-7, UTF-16 or ISO-2022)
+  refuses RSD documents and XML-RPC responses that contain a DTD, and RSD
+  documents that declare an encoding that could hide one (such as UTF-7,
+  UTF-16 or ISO-2022)
 - rate limits per visitor (IPv4 address, or IPv6 /64), per target site and
-  site-wide, and caps how many checks run at once
+  site-wide (step 1 with HTTP Basic credentials also counts against the target
+  site), and caps how many checks run at once
 - only accepts endpoints it discovered itself, and only the nine deep-test calls
 - only sends HTTP Basic credentials to the site you entered (its www./apex alias
   or its subdomains; enter the main domain if the site spans several subdomains),
@@ -93,6 +95,14 @@ Example, in a small plugin or your theme's functions.php:
 
 To restrict access instead, password-protect the validator page: the plugin
 respects WordPress page passwords.
+
+PHP cannot put a timeout on DNS lookups, so one lookup can block for as long
+as the server's resolver allows (`timeout` x `attempts` x name servers in
+`/etc/resolv.conf`). On a public service, keep those low (for example
+`options timeout:2 attempts:2`, or a local caching resolver) and give PHP a
+wall-clock limit such as PHP-FPM's `request_terminate_timeout = 150`. Keep that
+limit below `slot_ttl` (by default the time budget + 120 s, so 165 s), or a
+stalled request can outlive its concurrency slot.
 
 ## External libs ##
 

@@ -245,6 +245,15 @@ function xml_rpc_validator_resolve_url( $url ) {
 	if ( $is_ip ) {
 		$ips[] = $host_plain;
 	} else {
+		// PHP's resolver functions cannot be given a timeout: each lookup can block
+		// for as long as the system resolver allows (resolv.conf "timeout" x
+		// "attempts" x name servers). So look up only while the run has time left,
+		// and do a second lookup (hosts file, other resolvers) only when DNS gave
+		// nothing. The connection is pinned to the address checked here, so
+		// addresses from other sources cannot be used behind our back.
+		if ( XML_RPC_Validator_HTTP::remaining() < 1 ) {
+			return new WP_Error( 'time_budget_exceeded', __( 'The check took too long and was stopped. The site may be slow or unreachable.' ) );
+		}
 		$records = @dns_get_record( $host_plain, DNS_A | DNS_AAAA ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
 		if ( is_array( $records ) ) {
 			foreach ( $records as $record ) {
@@ -256,9 +265,11 @@ function xml_rpc_validator_resolve_url( $url ) {
 				}
 			}
 		}
-		$v4 = @gethostbynamel( $host_plain ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
-		if ( is_array( $v4 ) ) {
-			$ips = array_merge( $ips, $v4 );
+		if ( empty( $ips ) && XML_RPC_Validator_HTTP::remaining() >= 1 ) {
+			$v4 = @gethostbynamel( $host_plain ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
+			if ( is_array( $v4 ) ) {
+				$ips = $v4;
+			}
 		}
 	}
 	$ips = array_values( array_unique( $ips ) );
@@ -745,7 +756,7 @@ final class XML_RPC_Validator_Limits {
 			'global_max'    => 1200, // all checks and credentialed calls site-wide ...
 			'global_window' => 600,  // ... per 10 minutes (bounds total relay volume and counter rows)
 			'concurrency'   => 4,    // validations running at the same time, site-wide (0 = no limit)
-			'slot_ttl'      => (int) ceil( XML_RPC_Validator_HTTP::budget() ) + 30,
+			'slot_ttl'      => (int) ceil( XML_RPC_Validator_HTTP::budget() ) + 120, // + a DNS lookup stalled at the system resolver's limit
 		);
 		$settings = apply_filters( 'xml_rpc_validator_rate_limits', $defaults );
 		return wp_parse_args( is_array( $settings ) ? $settings : array(), $defaults );
@@ -1465,7 +1476,12 @@ class Blog_Validator {
 		// before parsing: entity references in attributes are expanded outside
 		// PHP's memory limit, and UTF-16 would hide a DTD from a byte search.
 		if ( ! xml_rpc_validator_xml_is_plain( $body ) ) {
-			xml_rpc_validator_logIO( 'O', 'The RSD document contains a document type declaration (DTD), control characters or an unsupported character encoding, which a WordPress RSD document never has. Refusing to parse it.' );
+			xml_rpc_validator_logIO(
+				'O',
+				xml_rpc_validator_xml_is_plain( $body, false )
+					? 'The RSD document declares a character encoding that could hide markup from the safety checks (only UTF-8 and other ASCII-compatible encodings are accepted). Refusing to parse it.'
+					: 'The RSD document contains a document type declaration (DTD) or control characters, which a WordPress RSD document never has. Refusing to parse it.'
+			);
 			$error_obj = $xml_rpc_validator_errors['MALFORMED_RSD'];
 			return new WP_Error( $error_obj['code'], __( 'The RSD document contains a document type declaration (DTD), which is not allowed.' ) );
 		}
@@ -1774,9 +1790,10 @@ class wp_xmlrpc_client {
 		}
 
 		$malformed = $xml_rpc_validator_errors['XMLRPC_RESPONSE_MALFORMED_2'];
-		// Same rule as for RSD documents: no DTD. (The declared encoding is not
-		// checked here: WordPress's parser ignores it, and the bytes were already
-		// checked as UTF-8 above, so sites with another blog_charset still pass.)
+		// The shared pre-parse rule: no DTD, no control characters, nothing before
+		// the first "<". The declared encoding is not checked here: WordPress's
+		// parser strips the declaration, and the bytes were checked as UTF-8 above,
+		// so sites with any blog_charset still pass.
 		if ( ! xml_rpc_validator_xml_is_plain( $contents, false ) ) {
 			$this->error = new WP_Error( $malformed['code'], $malformed['message'], 'The response contains a document type declaration (<!DOCTYPE or <!ENTITY>), which a WordPress XML-RPC response never has.' );
 			return $this->error;

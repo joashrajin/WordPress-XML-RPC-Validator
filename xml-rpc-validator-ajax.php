@@ -15,6 +15,9 @@ $xml_rpc_validator_utils->logging_buffer = '';
 $xrv_reply = function ( $ok, $error_html = '' ) {
 	global $xml_rpc_validator_utils;
 	nocache_headers();
+	if ( ! headers_sent() ) {
+		header( 'Cache-Control: no-cache, no-store, private, must-revalidate, max-age=0' ); // WordPress < 6.8 omits no-store
+	}
 	if ( $ok ) {
 		wp_send_json( array( 'ok', $xml_rpc_validator_utils->logging_buffer ) );
 	}
