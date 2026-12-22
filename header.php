@@ -39,8 +39,8 @@ wp_head();
 <body <?php body_class( 'xml-rpc-validator-page' ); ?>>
 	<div id="banner">
 		<h1 id="title">
-			<a href="<?php echo esc_url( $xrv_page_url ); ?>"><span>WordPress XML-RPC Validation Service</span> </a>
+			<a href="<?php echo esc_url( $xrv_page_url ); ?>"><span>XML-RPC Validation Service for WordPress</span> </a>
 		</h1>
-		<p id="tagline">Check the XML-RPC Endpoint of your site | Third-party validation tool</p>
+		<p id="tagline">Check the XML-RPC Endpoint of your site</p>
 	</div>
 	<div id="content">
