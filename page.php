@@ -86,8 +86,9 @@ if ( 'home' === $xrv_action ) :
 				  <option value="wp-nokia/1.0">WordPress for Nokia</option>
 				  <option value="wp-windowsphone/1.5">WordPress for Windows Phone7</option>
 				</select>
-				<input type='text' name='user_agent' id='user_agent' class='input' value='<?php echo esc_attr( $has_ua ? $prefill_ua : 'WordPress XML-RPC Client/1.1' ); ?>' size='70' tabindex='10'/>
+				<input type='text' name='user_agent' id='user_agent' class='input' value='<?php echo esc_attr( $has_ua ? $prefill_ua : 'WordPress XML-RPC Client/1.1' ); ?>' size='70' aria-label='<?php esc_attr_e( 'User Agent' ); ?>'/>
 			</p>
+			<div id="xmlrpc_validator_http_auth">
 			<br/>
 			<p>
 				<label for="enable_401_auth_checkbox"><?php _e( 'Enable HTTP Auth' ); ?></label>
@@ -101,6 +102,7 @@ if ( 'home' === $xrv_action ) :
 				<label for="HTTP_auth_user_pass"><?php _e( 'Password' ); ?></label>
 				<input type="password" name="HTTP_auth_user_pass" id="HTTP_auth_user_pass" class="input" value="" size="20" tabindex="210" autocomplete="new-password" />
 			</p>
+			</div>
 		</fieldset>
 
 		<p class="submit_button">

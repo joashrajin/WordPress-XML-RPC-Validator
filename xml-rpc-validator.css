@@ -221,6 +221,7 @@ fieldset {
 
 /* ---------- Buttons ---------- */
 p.submit_button { margin: 1.3rem 0 0; text-align: left; }
+#xmlrpc_validator_main p.submit_button { margin-top: 1.3rem; } /* outranks "#xmlrpc_validator_main p" */
 
 input[type="submit"],
 .button-primary,

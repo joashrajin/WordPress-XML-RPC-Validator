@@ -1,7 +1,7 @@
 <?php
 /*
 Plugin Name: XML-RPC Validator
-Version: 0.3
+Version: 0.3.1
 Description: Checks the validity of the XML-RPC endpoint of a WordPress site, including detection of blocked/redirected endpoints. Runs as a public page with built-in abuse controls (address checks, rate limits, time and size limits).
 Author: Danilo E and Joash Rajin
 Author URI:
@@ -17,7 +17,7 @@ if ( version_compare( $wp_version, '4.7', '<' ) || version_compare( PHP_VERSION,
 	return; // Too old: do nothing rather than stop the whole site.
 }
 
-define( 'XMLRPC_VALIDATOR_VERSION', '0.3' );
+define( 'XMLRPC_VALIDATOR_VERSION', '0.3.1' );
 define( 'XMLRPC_VALIDATOR_PLUGIN_DIR', __DIR__ );
 define( 'XMLRPC_VALIDATOR__PLUGIN_URL', plugins_url( '', __FILE__ ) );
 

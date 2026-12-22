@@ -104,6 +104,16 @@ wall-clock limit such as PHP-FPM's `request_terminate_timeout = 150`. Keep that
 limit below `slot_ttl` (by default the time budget + 120 s, so 165 s), or a
 stalled request can outlive its concurrency slot.
 
+### Hiding form fields ###
+
+To keep password fields off your page, add this under Additional CSS:
+
+    /* HTTP Auth fields under "More Options", and the step two login form */
+    #xmlrpc_validator_http_auth, #credentialInfoform { display: none !important; }
+
+"More Options" then only offers the user agent. This hides the fields; it does
+not turn the features off on the server.
+
 ## External libs ##
 
 This plugin uses the following libs:
