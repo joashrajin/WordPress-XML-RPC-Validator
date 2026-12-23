@@ -1,0 +1,74 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run it replaces; runs on master always finish.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint-php70:
+    name: Plugin syntax on PHP 7.0
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: '7.0' # the plugin's "Requires PHP"
+          coverage: none
+      - run: tests/lint.sh plugin
+
+  suites:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Newest PHP, latest WordPress
+            php: latest
+            wordpress: latest
+            sqlite: latest
+          # The oldest pair the rig can run: the SQLite plugin needs WordPress 6.4,
+          # the rig PHP 7.4. The SQLite plugin is pinned so that a later release
+          # with higher requirements does not break this job.
+          - name: PHP 7.4, WordPress 6.4
+            php: '7.4'
+            wordpress: '6.4.15'
+            sqlite: '3.2.1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: curl, dom, intl, mbstring, pdo_sqlite
+          coverage: none
+      - name: Run all suites
+        run: tests/run.sh
+        env:
+          WP_VERSION: ${{ matrix.wordpress }}
+          SQLITE_PLUGIN_VERSION: ${{ matrix.sqlite }}
+      # Only the logs folder: run.sh has removed the rig's (random, local-only)
+      # passwords from it, and the credentials file is not in there.
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-php-${{ matrix.php }}-wp-${{ matrix.wordpress }}
+          path: tests/.build/logs/
+          include-hidden-files: true # .build starts with a dot
+          if-no-files-found: ignore
+          retention-days: 7

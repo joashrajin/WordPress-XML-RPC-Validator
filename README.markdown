@@ -114,6 +114,11 @@ To keep password fields off your page, add this under Additional CSS:
 "More Options" then only offers the user agent. This hides the fields; it does
 not turn the features off on the server.
 
+## Tests ##
+
+`tests/run.sh` tests the plugin end to end on a throwaway WordPress; it also runs on every pull request.
+See [tests/README.md](tests/README.md) for settings and how to add a check.
+
 ## External libs ##
 
 This plugin uses the following libs:
