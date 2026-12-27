@@ -63,8 +63,10 @@ function xmlrpc_string_array( $strings ) {
 	return '<?xml version="1.0" encoding="UTF-8"?>' . "\n<methodResponse><params><param><value><array><data>"
 		. $v . "</data></array></value></param></params></methodResponse>\n";
 }
-function wp_methods() { // the methods the validator's checkAvailableMethods() requires
+function wp_methods() { // the methods the validator's checkAvailableMethods() looks for
 	return array( 'system.multicall', 'system.listMethods', 'system.getCapabilities',
+		'wp.getProfile', 'wp.getUsers', 'wp.getPost', 'wp.getPosts', 'wp.newPost', 'wp.editPost', 'wp.deletePost', 'wp.getPostTypes', 'wp.getPostFormats',
+		'wp.getTerm', 'wp.getTerms', 'wp.newTerm', 'wp.editTerm', 'wp.deleteTerm', 'wp.getMediaItem', 'wp.getMediaLibrary', 'wp.deleteFile',
 		'wp.getUsersBlogs', 'wp.getPage', 'wp.getCommentStatusList', 'wp.newComment', 'wp.editComment', 'wp.deleteComment',
 		'wp.getComments', 'wp.getComment', 'wp.setOptions', 'wp.getOptions', 'wp.getPageTemplates', 'wp.getPageStatusList',
 		'wp.getPostStatusList', 'wp.getCommentCount', 'wp.uploadFile', 'wp.suggestCategories', 'wp.deleteCategory',

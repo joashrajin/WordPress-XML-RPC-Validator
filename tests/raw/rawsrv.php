@@ -1,5 +1,5 @@
 <?php
-if ( 'cli' !== PHP_SAPI && 'cli-server' !== PHP_SAPI ) {
+if ( 'cli' !== PHP_SAPI ) {
 	exit; // Test code: never runs on a live site.
 }
 // Raw-socket fixture server, for replies that php -S cannot send (such as bare-LF header lines).
@@ -8,7 +8,7 @@ require dirname( __DIR__ ) . '/tools/bootstrap.php';
 $log = E2E_BUILD . '/logs/raw.requests.log';
 $srv = stream_socket_server('tcp://127.0.0.1:' . (getenv('RAWPORT') ?: '8788'), $en, $es);
 if (!$srv) { fwrite(STDERR, "listen failed: $es\n"); exit(1); }
-$methods = array('wp.getUsersBlogs','wp.getPage','wp.getCommentStatusList','wp.newComment','wp.editComment','wp.deleteComment','wp.getComments','wp.getComment','wp.setOptions','wp.getOptions','wp.getPageTemplates','wp.getPageStatusList','wp.getPostStatusList','wp.getCommentCount','wp.uploadFile','wp.suggestCategories','wp.deleteCategory','wp.newCategory','wp.getTags','wp.getCategories','wp.getAuthors','wp.getPageList','wp.editPage','wp.deletePage','wp.newPage','wp.getPages','mt.publishPost','mt.getTrackbackPings','mt.supportedTextFilters','mt.supportedMethods','mt.setPostCategories','mt.getPostCategories','mt.getRecentPostTitles','mt.getCategoryList','metaWeblog.getUsersBlogs','metaWeblog.deletePost','metaWeblog.newMediaObject','metaWeblog.getCategories','metaWeblog.getRecentPosts','metaWeblog.getPost','metaWeblog.editPost','metaWeblog.newPost','blogger.deletePost','blogger.editPost','blogger.newPost','blogger.getRecentPosts','blogger.getPost','blogger.getUserInfo','blogger.getUsersBlogs','system.listMethods');
+$methods = array('wp.getProfile','wp.getUsers','wp.getPost','wp.getPosts','wp.newPost','wp.editPost','wp.deletePost','wp.getPostTypes','wp.getPostFormats','wp.getTerm','wp.getTerms','wp.newTerm','wp.editTerm','wp.deleteTerm','wp.getMediaItem','wp.getMediaLibrary','wp.deleteFile','wp.getUsersBlogs','wp.getPage','wp.getCommentStatusList','wp.newComment','wp.editComment','wp.deleteComment','wp.getComments','wp.getComment','wp.setOptions','wp.getOptions','wp.getPageTemplates','wp.getPageStatusList','wp.getPostStatusList','wp.getCommentCount','wp.uploadFile','wp.suggestCategories','wp.deleteCategory','wp.newCategory','wp.getTags','wp.getCategories','wp.getAuthors','wp.getPageList','wp.editPage','wp.deletePage','wp.newPage','wp.getPages','mt.publishPost','mt.getTrackbackPings','mt.supportedTextFilters','mt.supportedMethods','mt.setPostCategories','mt.getPostCategories','mt.getRecentPostTitles','mt.getCategoryList','metaWeblog.getUsersBlogs','metaWeblog.deletePost','metaWeblog.newMediaObject','metaWeblog.getCategories','metaWeblog.getRecentPosts','metaWeblog.getPost','metaWeblog.editPost','metaWeblog.newPost','blogger.deletePost','blogger.editPost','blogger.newPost','blogger.getRecentPosts','blogger.getPost','blogger.getUserInfo','blogger.getUsersBlogs','system.listMethods');
 function lm_xml($methods, $pad) {
   $v = '';
   foreach ($methods as $m) $v .= "<value><string>$m</string></value>";
@@ -53,6 +53,10 @@ while (true) {
     sleep((int)(getenv('STALL') ?: 8));
     $junk = 'this is not gzip at all, just text';
     $resp = "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Encoding: gzip\r\nContent-Length: " . strlen($junk) . "\r\nConnection: close\r\n\r\n" . $junk;
+  } elseif ($route === 'hangup') {
+    $resp = ''; // closes without a reply
+  } elseif ($route === 'cut') {
+    $resp = "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n" . substr(lm_xml($methods, 0), 0, 300);
   } else {
     $resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
   }

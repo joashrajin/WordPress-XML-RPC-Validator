@@ -37,6 +37,10 @@ example to get a newer "latest" WordPress.
 - `suites/happy_path.php` (12 checks): what a visitor does. Opens the page, enters
   the target's address, signs in, and runs all nine deep tests exactly as the
   page's JavaScript would.
+- `suites/results_tests.php` (59 checks): what the visitor is told. The target plays
+  sites that block or break XML-RPC (firewalls, redirects, maintenance mode, text
+  before the reply and so on), and each must get the right explanation. Also the
+  report, connections that fail, and passwords that a site sends back.
 - `suites/security_tests.php` (73 checks): no effect on the rest of the host site,
   request loops, server-side request forgery, DTDs and hidden encodings, size and
   time limits, output escaping, forged requests, failed logins on the target,
@@ -63,7 +67,7 @@ Call `check( $ok, $name, $why )` in a suite and raise the number in its
 A new suite is a new file `suites/<name>.php`; `run.sh` finds it by itself:
 
     <?php
-    if ( 'cli' !== PHP_SAPI && 'cli-server' !== PHP_SAPI ) {
+    if ( 'cli' !== PHP_SAPI ) {
         exit; // Test code: never runs on a live site.
     }
     require dirname( __DIR__ ) . '/lib.php';
@@ -72,7 +76,8 @@ A new suite is a new file `suites/<name>.php`; `run.sh` finds it by itself:
     finish( 1 );
 
 Every PHP file here starts with that guard, so it does nothing if it ever ends up
-on a live site; `lint.sh` fails without it. Misbehaving servers belong in
+on a live site; `lint.sh` fails without it. Only the files that PHP's own web server
+has to run also accept `cli-server`. Misbehaving servers belong in
 `evil/router.php`, or in `raw/rawsrv.php` if PHP's own web server cannot send the
 reply.
 
@@ -89,4 +94,5 @@ A mu-plugin that makes the target block or break XML-RPC goes in
 `templates/target/`. A suite selects the scenario by writing its name to
 `E2E_BUILD . '/scenario'`; the mu-plugin reads that file from
 `XRV_E2E_BUILD_DIR . '/scenario'` on each request. `run.sh` deletes the file
-before every suite, so the target normally behaves.
+before every suite, so the target normally behaves. The scenarios are in
+`templates/target/e2e-scenarios.php`; `suites/results_tests.php` uses them.

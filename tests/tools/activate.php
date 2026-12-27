@@ -1,5 +1,5 @@
 <?php
-if ( 'cli' !== PHP_SAPI && 'cli-server' !== PHP_SAPI ) {
+if ( 'cli' !== PHP_SAPI ) {
 	exit; // Test code: never runs on a live site.
 }
 // php activate.php : activates the plugin on the host site, prints VALIDATOR_PAGE_ID= and VALIDATOR_URL=

@@ -265,6 +265,60 @@ p.submit_button input:active { transform: translateY(1px); }
 .xrv-banner.cross { background: var(--err-bg); border: 1px solid var(--err); }
 .xrv-banner.tick::before, .xrv-banner.cross::before { position: absolute; left: 0.9rem; top: 0.95rem; }
 
+/* ---------- Result of a check ---------- */
+.xrv-result {
+	padding: 1rem 1.1rem;
+	border: 1px solid var(--border);
+	border-left-width: 5px;
+	border-radius: var(--radius-sm);
+	color: var(--text);
+	overflow-wrap: anywhere;
+}
+.xrv-result + .xrv-result { margin-top: 0.8rem; }
+.xrv-passed  { background: var(--ok-bg);  border-color: var(--ok); }
+.xrv-failed  { background: var(--err-bg); border-color: var(--err); }
+.xrv-warning { background: var(--surface-2); border-color: var(--warn); font-size: 0.92rem; }
+
+.xrv-site { font-family: var(--mono); font-size: 0.82rem; }
+.xrv-title { display: block; margin-top: 0.25rem; font-size: 1.15rem; font-weight: 700; line-height: 1.35; color: var(--heading); }
+.xrv-text { margin-top: 0.55rem; }
+.xrv-steps-title { margin-top: 0.9rem; font-weight: 700; color: var(--heading); }
+.xrv-steps { margin: 0.3rem 0 0; padding-left: 1.2rem; }
+.xrv-steps li { margin: 0.25rem 0; }
+.xrv-details { margin-top: 0.9rem; font-size: 0.85rem; }
+.xrv-details summary { cursor: pointer; font-weight: 600; }
+/* The accent colour alone is too faint on the tinted cards. */
+.xml-rpc-validator-page .xrv-result a,
+.xml-rpc-validator-page .xml_rpc_error a { color: var(--accent-hover); }
+.xrv-details > div { margin-top: 0.4rem; font-family: var(--mono); }
+
+/* Deep-test rows show the same explanations outside a card. */
+p.xml_rpc_error { overflow-wrap: anywhere; }
+
+.xrv-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.7rem; margin: 1.1rem 0; }
+.xrv-actions .xrv-button,
+.xrv-actions .xrv-button:visited {
+	display: inline-block;
+	padding: 0.55rem 1.1rem;
+	font-family: var(--sans);
+	font-size: 0.92rem;
+	font-weight: 600;
+	line-height: 1.4;
+	color: var(--text);
+	text-decoration: none;
+	background: var(--surface-2);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	cursor: pointer;
+}
+.xrv-actions .xrv-button:hover { border-color: var(--accent); }
+.xrv-actions .xrv-button:focus-visible { outline: none; border-color: var(--accent); box-shadow: var(--ring); }
+#xrv_copy_status { font-size: 0.88rem; color: var(--text-muted); }
+.xrv-report { font-size: 0.8rem; }
+
+.xrv-progress:not(:empty) { margin-top: 0.9rem; font-size: 0.92rem; color: var(--text-muted); text-align: center; }
+input[type="submit"][aria-disabled="true"] { opacity: 0.6; cursor: progress; }
+
 /* ---------- Status markers (deep-test rows) ---------- */
 #xmlrpc_validator_ajax_calls_response { margin-top: 0.5rem; }
 
@@ -328,12 +382,7 @@ ul.details li.detail-1::before, ul.details li.detail-0::before {
 
 @keyframes xrv-spin { to { transform: rotate(360deg); } }
 
-/* respect reduced-motion preference */
-@media (prefers-reduced-motion: reduce) {
-	.running::before { animation: none; }
-}
-
-/* ---------- Inline loading spinner (#url-loading, span.loading) ---------- */
+/* ---------- Inline loading spinner (span.loading) ---------- */
 input.loading, a.loading, button.loading, span.loading {
 	outline: none !important;
 	padding-right: 30px !important;
@@ -349,6 +398,11 @@ span.loading {
 	border-radius: 50%;
 	animation: xrv-spin 0.7s linear infinite;
 	vertical-align: middle;
+}
+
+/* respect reduced-motion preference */
+@media (prefers-reduced-motion: reduce) {
+	.running::before, span.loading { animation: none; }
 }
 
 /* ---------- Error tooltip (invalid URL) ---------- */

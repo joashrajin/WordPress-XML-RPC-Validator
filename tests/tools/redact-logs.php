@@ -1,5 +1,5 @@
 <?php
-if ( 'cli' !== PHP_SAPI && 'cli-server' !== PHP_SAPI ) {
+if ( 'cli' !== PHP_SAPI ) {
 	exit; // Test code: never runs on a live site.
 }
 // Remove the rig's passwords from everything in <build>/logs, which CI may upload.

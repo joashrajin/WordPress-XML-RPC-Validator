@@ -20,6 +20,9 @@ if ! rig_is_built; then
   "$TESTS_DIR/setup.sh" || die "setup failed"
 fi
 
+# Only the downloads above may need a proxy; the tests stay on 127.0.0.1.
+unset http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
+
 finish() {
   "$TESTS_DIR/stop.sh"
   "$PHP_BIN" "$TESTS_DIR/tools/redact-logs.php"

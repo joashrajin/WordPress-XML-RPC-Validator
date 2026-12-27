@@ -1,5 +1,5 @@
 <?php
-if ( 'cli' !== PHP_SAPI && 'cli-server' !== PHP_SAPI ) {
+if ( 'cli' !== PHP_SAPI ) {
 	exit; // Test code: never runs on a live site.
 }
 // php write-config.php host|target : writes the site's wp-config.php and SQLite drop-in.

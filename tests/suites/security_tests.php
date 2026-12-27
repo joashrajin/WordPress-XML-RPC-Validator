@@ -1,5 +1,5 @@
 <?php
-if ( 'cli' !== PHP_SAPI && 'cli-server' !== PHP_SAPI ) {
+if ( 'cli' !== PHP_SAPI ) {
 	exit; // Test code: never runs on a live site.
 }
 /**
@@ -42,7 +42,7 @@ function step1( $site_url, $extra = array() ) {
 	return array( $r, $home, $b );
 }
 function main_text( $html ) {
-	return e2e_xpath_text( $html, '//*[@id="xmlrpc_validator_main"]', 400 );
+	return e2e_xpath_text( $html, '//*[@id="xmlrpc_validator_main"]', 4000 );
 }
 function log_div( $html ) { // raw inner HTML of the log container
 	$x = e2e_xpath( $html );
@@ -87,7 +87,7 @@ do {
 	$b->get( $EVIL . '/loop/reset' );
 	list( $r ) = step1( $EVIL . '/loop/' );
 } while ( --$tries > 0 && $r && $r['elapsed'] >= 10 );
-check( $r && $r['elapsed'] < 20 && false !== stripos( main_text( $r['body'] ), 'Failed to check' ), 'self-loop fixture ends quickly with an error', $r ? "{$r['elapsed']}s: " . main_text( $r['body'] ) : 'no form' );
+check( $r && $r['elapsed'] < 20 && false !== strpos( $r['body'], 'xrv-result xrv-failed' ), 'self-loop fixture ends quickly with an error', $r ? "{$r['elapsed']}s: " . main_text( $r['body'] ) : 'no form' );
 check( $r && false !== strpos( log_div( $r['body'] ), '508' ), 'the validator saw its own page refuse the loop (508 in log)' );
 
 // ---- 4. Parsing / resource limits ---------------------------------------
@@ -225,7 +225,7 @@ check( ! e2e_has_id( $pw['body'], 'loginform' ) && false !== stripos( $pw['body'
 
 // ---- 14. Second gzip layer, host-name forms, ports, HTTP fallback, IPv6 -----------------------
 list( $r ) = step1( $RAW . '/lf/xmlrpc.php' );
-check( $r && false === stripos( main_text( $r['body'] ), 'Congratulations' ) && false !== strpos( main_text( $r['body'] ), '1000007' ), 'bare-LF Content-Encoding cannot smuggle a second gzip layer', $r ? "{$r['elapsed']}s: " . substr( main_text( $r['body'] ), 0, 120 ) : '' );
+check( $r && false === strpos( $r['body'], 'xrv-result xrv-passed' ) && false !== strpos( main_text( $r['body'] ), '1000007' ), 'bare-LF Content-Encoding cannot smuggle a second gzip layer', $r ? "{$r['elapsed']}s: " . substr( main_text( $r['body'] ), 0, 120 ) : '' );
 list( $r ) = step1( $RAW . '/badenc/xmlrpc.php' );
 check( $r && $r['elapsed'] < 13, "curl's internal retry stays inside the 10 s request limit", $r ? "{$r['elapsed']}s" : '' );
 list( $r ) = step1( 'http://127%2e0.0.1:' . $EVIL_PORT . '/record/xmlrpc.php' );
@@ -317,6 +317,7 @@ $o = array();
 // A listener that never answers: if curl uses it as a proxy the request stalls into it.
 $srv = stream_socket_server( 'tcp://127.0.0.1:0', $en, $es );
 $port = (int) substr( strrchr( stream_socket_get_name( $srv, false ), ':' ), 1 );
+putenv( 'no_proxy' ); putenv( 'NO_PROXY' ); // these would exempt 127.0.0.1
 putenv( "http_proxy=http://127.0.0.1:$port" ); putenv( "HTTP_PROXY=http://127.0.0.1:$port" ); putenv( "ALL_PROXY=http://127.0.0.1:$port" );
 add_filter( 'xml_rpc_validator_request_timeout', function () { return 2; } );
 // control: plain curl does honour the environment proxy
@@ -339,7 +340,7 @@ $o['forced_curl'] = 'curl' === $used && ! is_wp_error( $res );
 $bv = new Blog_Validator( $rig['TARGET_URL'] . '/' );
 global $xml_rpc_validator_utils;
 $notice = $xml_rpc_validator_utils->printErrors( $bv->check_wp_version( array( 'software_version' => array( 'value' => '1.0' ) ) ) );
-$o['notice_link'] = false !== strpos( $notice, '<a ' ) && false !== strpos( $notice, '</td><td></td><td>' );
+$o['notice_link'] = 1 === preg_match( '#<a href="https://wordpress\.org/documentation/wordpress-version/version-[0-9-]+/" #', $notice ) && 1 === substr_count( $notice, '<a ' );
 // IDN: non-transitional conversion on every ICU version; STD3 rejects fullwidth separators
 $o['idn_sharp_s'] = xml_rpc_validator_idn_to_ascii( "fa\u{00DF}.de" );
 $o['idn_fullwidth_colon'] = xml_rpc_validator_idn_to_ascii( "b\u{00FC}cher.example\u{FF1A}8080" );
@@ -367,7 +368,7 @@ PHP
 $pj = json_decode( $px, true );
 check( is_array( $pj ) && true === $pj['control_used_proxy'] && false === $pj['validator_used_proxy'] && true === $pj['validator_ok'], 'environment proxies are ignored for literal-IP targets too', $px );
 check( is_array( $pj ) && true === $pj['forced_curl'], 'requests always go through curl, even if another transport was chosen', $px );
-check( is_array( $pj ) && true === $pj['notice_link'], "the plugin's own update notice still shows its link (and no stray data)", $px );
+check( is_array( $pj ) && true === $pj['notice_link'], "the plugin's own update notice still shows its link (and no other)", $px );
 check( is_array( $pj ) && 'xn--fa-hia.de' === $pj['idn_sharp_s'] && false === $pj['idn_fullwidth_colon'], 'IDN conversion is non-transitional (faß.de stays its own domain) and rejects fullwidth separators', is_array( $pj ) ? var_export( array( $pj['idn_sharp_s'], $pj['idn_fullwidth_colon'] ), true ) : '' );
 check( is_array( $pj ) && $pj['cleanup']['deleted'] >= 1 && false === $pj['cleanup']['dead'] && true === $pj['cleanup']['live'] && true === $pj['cleanup']['other'] && true === $pj['cleanup']['daily_hook'], 'expired rate-limit counters are deleted (live and unrelated rows kept), also daily', is_array( $pj ) ? wp_json_encode_safe( $pj['cleanup'] ) : '' );
 check( is_array( $pj ) && 0 === $pj['deactivate_left'] && true === $pj['page_back'], 'deactivation removes all counters and slots', is_array( $pj ) ? $pj['deactivate_left'] . ' left' : '' );

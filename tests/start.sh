@@ -5,6 +5,8 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 [ -f "$BUILD/stamp" ] || die "rig not built: run tests/setup.sh first"
 [ -z "$(rig_pids)" ] || die "servers are already running: run tests/stop.sh first"
+# Everything is on 127.0.0.1: a proxy from the environment would only be in the way.
+unset http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
 for port in $RIG_PORTS; do
   if port_in_use "$port"; then die "port $port is already in use"; fi
 done
