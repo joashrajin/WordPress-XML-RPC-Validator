@@ -13,11 +13,12 @@
 
 defined( 'ABSPATH' ) || exit;
 
-if ( ! class_exists( 'UserAgentInfo' ) ) {
-	require_once __DIR__ . '/UserAgentInfo.php';
-}
 require_once ABSPATH . WPINC . '/class-IXR.php';
 require_once __DIR__ . '/diagnosis.php';
+require_once __DIR__ . '/app-sign-in.php';
+
+/** The longest address that is requested, entered or named by a site. */
+define( 'XMLRPC_VALIDATOR_MAX_URL_BYTES', 2048 );
 
 if ( ! defined( 'XMLRPC_VALIDATOR_USER_AGENT' ) ) {
 	define( 'XMLRPC_VALIDATOR_USER_AGENT', 'WordPress XML-RPC Client' );
@@ -54,16 +55,17 @@ function xml_rpc_validator_post( $key ) {
 }
 
 /**
- * True when a username or password in this request is longer than the validator
- * takes. The longer they are, the longer a hostile reply can keep redact() busy.
+ * Why the submitted form is refused because something in it is too long, or ''.
+ * Passwords: the longer they are, the longer a hostile reply can keep redact()
+ * busy. Addresses: WordPress needs minutes to clean some very long ones.
  */
-function xml_rpc_validator_credentials_too_long() {
+function xml_rpc_validator_too_long() {
 	foreach ( array( 'user_login', 'user_pass', 'xrv_user_login', 'xrv_user_pass', 'HTTP_auth_user_login', 'HTTP_auth_user_pass' ) as $field ) {
 		if ( strlen( xml_rpc_validator_post( $field ) ) > 256 ) {
-			return true;
+			return __( 'Usernames and passwords longer than 256 bytes cannot be checked.' );
 		}
 	}
-	return false;
+	return strlen( xml_rpc_validator_post( 'site_url' ) ) > XMLRPC_VALIDATOR_MAX_URL_BYTES ? __( 'This address is too long to be checked.' ) : '';
 }
 
 /** A GET parameter as an unslashed string ('' when missing or not a string). */
@@ -118,6 +120,62 @@ function xml_rpc_validator_header_value( $response, $name ) {
 function xml_rpc_validator_header_values( $response, $name ) {
 	$all = is_array( $response ) ? wp_remote_retrieve_header( $response, $name ) : '';
 	return implode( ', ', array_filter( (array) $all, 'is_scalar' ) );
+}
+
+/**
+ * The tags of a web page that say something about WordPress: link, meta, and
+ * script files from the WordPress folders. The HTML parser gets only these, at
+ * most 64 KB: a tag with very many attributes would keep it busy for minutes.
+ */
+function xml_rpc_validator_page_tags( $html ) {
+	$html  = (string) $html;
+	$lower = strtolower( $html );
+	$tags  = '';
+	$at    = 0;
+	for ( $i = 0; $i < 20000 && preg_match( '#<(?:!--|(?:link|meta|script|style)(?=[\s/>]))#', $lower, $m, PREG_OFFSET_CAPTURE, $at ); $i++ ) {
+		list( $open, $at ) = $m[0];
+		$end               = '<!--' === $open ? '-->' : '';
+		$tag               = '';
+		if ( '' === $end ) {
+			$tag = preg_match( '#^<[a-z]++(?:[\s/]++|=\s*+(?:"[^"]*+"|\'[^\']*+\'|[^\s>]*+)|[^\s/>=]++)*+>#i', substr( $html, $at, 4096 ), $t ) ? $t[0] : '';
+			if ( '<script' === $open || '<style' === $open ) {
+				$end = '</' . substr( $open, 1 );
+			}
+		}
+		if ( '<link' === $open || '<meta' === $open || ( '<script' === $open && preg_match( '/wp-(content|includes)/', $tag ) ) ) {
+			if ( strlen( $tags ) + strlen( $tag ) > 65000 ) {
+				break;
+			}
+			$tags .= $tag . ( '<script' === $open ? '</script>' : '' ) . "\n";
+		}
+		$at += max( strlen( $open ), strlen( $tag ) );
+		if ( '' !== $end ) { // the text of a comment, script or style is not part of the page
+			$at = strpos( $lower, $end, $at );
+			if ( false === $at ) {
+				break;
+			}
+			$at += strlen( $end );
+		}
+	}
+	return $tags;
+}
+
+/** Search the tags of a web page (see above) with XPath. Null when there are none. */
+function xml_rpc_validator_html_xpath( $html ) {
+	$tags = xml_rpc_validator_page_tags( $html );
+	if ( '' === trim( $tags ) ) {
+		return null;
+	}
+	$previous = libxml_use_internal_errors( true );
+	try {
+		$dom = new DOMDocument();
+		return $dom->loadHTML( '<html><head>' . $tags . '</head></html>', LIBXML_NONET ) ? new DOMXPath( $dom ) : null;
+	} catch ( Throwable $e ) {
+		return null;
+	} finally {
+		libxml_clear_errors();
+		libxml_use_internal_errors( $previous );
+	}
 }
 
 /** Format request or response headers for the log, never showing credentials. */
@@ -216,7 +274,10 @@ function xml_rpc_validator_is_local_host( $host ) {
  *                        returned ip is the address the request is pinned to.
  */
 function xml_rpc_validator_resolve_url( $url ) {
-	$url   = trim( (string) $url );
+	$url = trim( (string) $url );
+	if ( strlen( $url ) > XMLRPC_VALIDATOR_MAX_URL_BYTES ) {
+		return new WP_Error( 'unsafe_url', __( 'The address is too long.' ) );
+	}
 	$parts = wp_parse_url( $url );
 
 	if ( empty( $parts['scheme'] ) || empty( $parts['host'] ) ) {
@@ -342,34 +403,30 @@ function xml_rpc_validator_is_safe_url( $url ) {
 
 /**
  * Resolve a (possibly relative) URL found in a response against the URL it came from.
+ *
+ * WP_Http::make_absolute_url() is not used: it never returns for "a../b". The
+ * text of $maybe_relative stays as it is, "../" and "#" included: a password in it
+ * would not be recognised after a change. The request library resolves "../".
  */
 function xml_rpc_validator_make_absolute_url( $maybe_relative, $base_url ) {
-	$maybe_relative = trim( (string) $maybe_relative );
-
-	if ( method_exists( 'WP_Http', 'make_absolute_url' ) ) {
-		return WP_Http::make_absolute_url( $maybe_relative, $base_url );
-	}
-	if ( '' === $maybe_relative ) {
+	$url  = trim( (string) $maybe_relative );
+	$base = wp_parse_url( $base_url );
+	if ( '' === $url ) {
 		return $base_url;
 	}
-	if ( preg_match( '#^[a-z][a-z0-9+.\-]*://#i', $maybe_relative ) ) {
-		return $maybe_relative;
+	if ( preg_match( '#^[a-z][a-z0-9+.\-]*:#i', $url ) || empty( $base['scheme'] ) || empty( $base['host'] ) ) {
+		return $url;
 	}
-	$base = wp_parse_url( $base_url );
-	if ( empty( $base['scheme'] ) || empty( $base['host'] ) ) {
-		return $maybe_relative;
+	if ( 0 === strpos( $url, '//' ) ) {
+		return $base['scheme'] . ':' . $url;
 	}
-	$authority = $base['scheme'] . '://' . $base['host'] . ( isset( $base['port'] ) ? ':' . $base['port'] : '' );
-	if ( 0 === strpos( $maybe_relative, '//' ) ) {
-		return $base['scheme'] . ':' . $maybe_relative;
+	$path = isset( $base['path'] ) ? $base['path'] : '/';
+	if ( '/' === $url[0] ) {
+		$path = '';
+	} elseif ( '?' !== $url[0] && '#' !== $url[0] ) {
+		$path = substr( $path, 0, (int) strrpos( $path, '/' ) + 1 );
 	}
-	if ( 0 === strpos( $maybe_relative, '/' ) ) {
-		return $authority . $maybe_relative;
-	}
-	$base_path = isset( $base['path'] ) ? $base['path'] : '/';
-	$slash     = strrpos( $base_path, '/' );
-	$dir       = ( false === $slash ) ? '/' : substr( $base_path, 0, $slash + 1 );
-	return $authority . $dir . $maybe_relative;
+	return $base['scheme'] . '://' . $base['host'] . ( isset( $base['port'] ) ? ':' . $base['port'] : '' ) . $path . $url;
 }
 
 /**
@@ -441,9 +498,10 @@ function xml_rpc_validator_encoding_is_ascii_compatible( $name ) {
  * True when an XML body can be parsed without a DTD sneaking past the checks.
  * Refuses: anything before the first "<" (other than one UTF-8 byte-order
  * mark), control characters XML does not allow (this includes NUL, so UTF-16
- * and UTF-32, and the escape and shift bytes of stateful encodings), and any
- * DTD. With $check_encoding, also refuses a declared encoding that is not
- * ASCII-compatible (see above).
+ * and UTF-32, and the escape and shift bytes of stateful encodings), any DTD,
+ * and an element with more than 20 attributes: replies have a few at most, and
+ * thousands keep the parser busy for minutes. With $check_encoding, also refuses
+ * a declared encoding that is not ASCII-compatible (see above).
  */
 function xml_rpc_validator_xml_is_plain( $body, $check_encoding = true ) {
 	$body = (string) $body;
@@ -454,6 +512,10 @@ function xml_rpc_validator_xml_is_plain( $body, $check_encoding = true ) {
 		return false;
 	}
 	if ( $check_encoding && preg_match( '/^<\?xml[^>]*\bencoding\s*=\s*["\']([^"\']*)["\']/i', $body, $m ) && ! xml_rpc_validator_encoding_is_ascii_compatible( $m[1] ) ) {
+		return false;
+	}
+	// "<" cannot be in an attribute, so each search ends at the next one.
+	if ( 0 !== preg_match( '/<[^<>"\'!?\/][^<>"\']*+(?:(?:"[^<"]*+"|\'[^<\']*+\')[^<>"\']*+){21}/', $body ) ) {
 		return false;
 	}
 	return ! preg_match( '/<!\s*(DOCTYPE|ENTITY)/i', $body );
@@ -499,11 +561,54 @@ final class XML_RPC_Validator_HTTP {
 	private static $enforced   = array();
 	private static $trace      = array();
 
+	/** Most bytes and lines of headers that are read for one request. */
+	const MAX_HEAD_BYTES = 65536;
+	const MAX_HEAD_LINES = 500;
+
+	/**
+	 * For all requests of one check together: most reports of progress by curl, which
+	 * reads at most a few KB between two of them, and most parts of bodies.
+	 */
+	const MAX_ROUNDS = 20000;
+	const MAX_PARTS  = 60000;
+
+	/** Seconds of processor time for one check. A normal one needs a tenth of a second. */
+	const MAX_CPU_SECONDS = 3;
+
+	private static $cpu_start = 0;
+
+	private static $head       = '';    // the headers of the reply, as they arrive
+	private static $head_done  = false; // the empty line after them was seen
+	private static $head_bytes = 0;     // all of them, with interim replies and trailers
+	private static $head_lines = 0;
+	private static $layers     = 0;     // layers of compression that the headers have named so far
+	private static $in_layers  = false; // whether the last header names them, so that a folded line can add more
+	private static $body       = '';
+	private static $rounds     = 0;
+	private static $parts      = 0;
+	private static $stopped    = '';    // why the transfer was stopped: body, size, packed or cpu
+
 	/** Start the time budget for this incoming request (idempotent). */
 	public static function start_run() {
 		if ( null === self::$started ) {
-			self::$started = microtime( true );
+			self::$started   = microtime( true );
+			self::$cpu_start = self::cpu_seconds();
 		}
+	}
+
+	/** Processor time of this process so far, or 0 when it cannot be told or is shared with other requests. */
+	private static function cpu_seconds() {
+		$used = ! PHP_ZTS && function_exists( 'getrusage' ) ? getrusage() : false;
+		return $used ? $used['ru_utime.tv_sec'] + $used['ru_stime.tv_sec'] + ( $used['ru_utime.tv_usec'] + $used['ru_stime.tv_usec'] ) / 1000000 : 0;
+	}
+
+	private static function is_cpu_used_up() {
+		return self::cpu_seconds() - self::$cpu_start > self::MAX_CPU_SECONDS;
+	}
+
+	/** Whether the replies of this check came in more pieces than any normal site sends. */
+	private static function is_too_much() {
+		return self::$rounds > self::MAX_ROUNDS || self::$parts > self::MAX_PARTS;
 	}
 
 	/** Seconds of outbound work allowed per incoming request. */
@@ -563,7 +668,7 @@ final class XML_RPC_Validator_HTTP {
 	 */
 	private static function send( $url, $args ) {
 		$too_long = new WP_Error( 'time_budget_exceeded', __( 'The check took too long and was stopped. The site may be slow or unreachable.' ) );
-		if ( self::remaining() < 1 ) {
+		if ( self::remaining() < 1 || self::is_cpu_used_up() || self::is_too_much() ) {
 			return $too_long;
 		}
 		// Without curl the connection cannot be pinned to the checked address.
@@ -619,6 +724,14 @@ final class XML_RPC_Validator_HTTP {
 		self::$allow_host = in_array( $host_plain, xml_rpc_validator_allowed_internal_hosts(), true ) ? $host_plain : null;
 		self::$curl_used  = false;
 		self::$handle     = null;
+		self::$head       = '';
+		self::$head_done  = false;
+		self::$head_bytes = 0;
+		self::$head_lines = 0;
+		self::$layers     = 0;
+		self::$in_layers  = false;
+		self::$body       = '';
+		self::$stopped    = '';
 
 		add_filter( 'http_request_args', array( __CLASS__, 'enforce_args' ), PHP_INT_MAX, 1 );
 		add_action( 'requests-requests.before_request', array( __CLASS__, 'on_before_request' ), PHP_INT_MAX, 5 );
@@ -642,8 +755,16 @@ final class XML_RPC_Validator_HTTP {
 			self::$direct     = true;
 			self::$allow_host = null;
 			self::$handle     = null;
+			self::$head       = '';
+			self::$body       = '';
 		}
 
+		if ( 'size' === self::$stopped ) {
+			return new WP_Error( 'reply_too_large', __( 'The site sent more than the validator reads.' ) );
+		}
+		if ( 'cpu' === self::$stopped ) {
+			return $too_long;
+		}
 		if ( ! is_wp_error( $response ) && ! self::$curl_used ) {
 			return new WP_Error( 'transport_unavailable', __( 'This server cannot run the validator safely: the request did not go through curl.' ) );
 		}
@@ -690,6 +811,12 @@ final class XML_RPC_Validator_HTTP {
 	public static function on_curl( $handle ) {
 		self::$curl_used = true;
 		self::$handle    = $handle;
+		// Requests has no limit for headers, and goes on downloading and unpacking
+		// after its limit for the body. on_before_parse() hands it what these collect.
+		curl_setopt( $handle, CURLOPT_HEADERFUNCTION, array( __CLASS__, 'on_head' ) );
+		curl_setopt( $handle, CURLOPT_WRITEFUNCTION, array( __CLASS__, 'on_body' ) );
+		curl_setopt( $handle, CURLOPT_PROGRESSFUNCTION, array( __CLASS__, 'on_progress' ) );
+		curl_setopt( $handle, CURLOPT_NOPROGRESS, false );
 		if ( defined( 'CURLOPT_PROTOCOLS' ) && defined( 'CURLPROTO_HTTP' ) && defined( 'CURLPROTO_HTTPS' ) ) {
 			curl_setopt( $handle, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS );
 		}
@@ -709,6 +836,75 @@ final class XML_RPC_Validator_HTTP {
 		}
 	}
 
+	/** One header line. Any other result than its length makes curl stop. */
+	public static function on_head( $handle, $line ) {
+		self::$head_bytes += strlen( $line );
+		self::$head_lines++;
+		if ( self::$head_bytes > self::MAX_HEAD_BYTES || self::$head_lines > self::MAX_HEAD_LINES ) {
+			self::$stopped = 'size';
+			return 0;
+		}
+		if ( self::is_packed_twice( $line ) ) {
+			self::$stopped = 'packed'; // 1 KB can keep curl busy for minutes, and nobody needs this
+			return 0;
+		}
+		if ( self::$head_done ) {
+			if ( '' !== self::$body || 0 !== strncasecmp( $line, 'HTTP/', 5 ) ) {
+				return strlen( $line ); // a trailer: nothing here needs it
+			}
+			self::$head      = ''; // what came before was an interim reply, such as "100 Continue"
+			self::$head_done = false;
+		}
+		self::$head .= $line;
+		// For curl, the headers end at any line that starts with a line break character.
+		self::$head_done = 0 !== strspn( $line, "\r\n", 0, 1 );
+		return strlen( $line );
+	}
+
+	/**
+	 * Whether the headers so far name more than one layer of compression. This looks at
+	 * every line, wherever it is: when the headers end, curl starts to unpack at once.
+	 */
+	private static function is_packed_twice( $line ) {
+		if ( 0 === strspn( $line, " \t", 0, 1 ) ) {
+			self::$in_layers = 1 === preg_match( '/^(?:content|transfer)-encoding[ \t]*:/i', $line );
+			$line            = self::$in_layers ? (string) substr( strstr( $line, ':' ), 1 ) : '';
+		}
+		if ( self::$in_layers ) {
+			$names         = array_map( 'trim', explode( ',', strtolower( $line ) ) );
+			self::$layers += count( array_diff( $names, array( '', 'chunked', 'identity', 'none' ) ) );
+		}
+		return self::$layers > 1;
+	}
+
+	/**
+	 * Called by curl again and again during the transfer. The limits in on_head()
+	 * and on_body() do not see everything: a compressed file can unpack to nothing,
+	 * and between the chunks of a body a site can send as much as it likes.
+	 */
+	public static function on_progress( $handle, $size, $received ) {
+		self::$rounds++;
+		if ( '' === self::$stopped && ( self::is_too_much() || $received > 2 * self::$enforced['limit_response_size'] ) ) {
+			self::$stopped = 'size';
+		} elseif ( '' === self::$stopped && self::is_cpu_used_up() ) {
+			self::$stopped = 'cpu';
+		}
+		return '' === self::$stopped ? 0 : 1; // 1 makes curl stop
+	}
+
+	/** A part of the body, already unpacked by curl. */
+	public static function on_body( $handle, $data ) {
+		self::$parts++;
+		$room = self::$enforced['limit_response_size'] - strlen( self::$body );
+		if ( strlen( $data ) <= $room ) {
+			self::$body .= $data;
+			return strlen( $data );
+		}
+		self::$body   .= substr( $data, 0, $room );
+		self::$stopped = 'body';
+		return 0; // without this, a small file could unpack to many gigabytes
+	}
+
 	/**
 	 * Report a failed transfer with curl's own error. Stopping here also keeps
 	 * Requests from sending the request a second time after some errors, which
@@ -716,6 +912,12 @@ final class XML_RPC_Validator_HTTP {
 	 * before reading the error: PHP then clears it.)
 	 */
 	public static function on_after_send() {
+		if ( self::$handle && 'body' === self::$stopped ) {
+			curl_setopt( self::$handle, CURLOPT_TIMEOUT, 1 ); // on_body() caused the error: clear it, and use what has arrived
+		}
+		if ( 'packed' === self::$stopped ) {
+			throw new Exception( 'cURL error 61: The reply is compressed more than once.' );
+		}
 		$number = self::$handle ? curl_errno( self::$handle ) : 0;
 		if ( $number ) {
 			throw new Exception( 'cURL error ' . $number . ': ' . curl_error( self::$handle ) );
@@ -723,30 +925,34 @@ final class XML_RPC_Validator_HTTP {
 	}
 
 	/**
-	 * curl has already removed one layer of Content-Encoding (within the size
-	 * cap). Drop the header so Requests does not decompress a second, unbounded
-	 * layer. The header block is read exactly as Requests::parse_response() reads
-	 * it (bare LF line breaks and folded lines included).
+	 * Hand the collected reply to Requests, without the headers that would make it
+	 * do slow or unlimited work: curl has already removed the chunks and one layer
+	 * of compression, so Requests must not do that again, and nothing here uses
+	 * cookies. The lines are split exactly as Requests::parse_response() does it
+	 * (bare LF line breaks and folded lines included).
 	 */
 	public static function on_before_parse( &$raw ) {
-		if ( ! self::$curl_used || ! is_string( $raw ) ) {
+		if ( ! self::$curl_used ) {
 			return;
 		}
-		$pos = strpos( $raw, "\r\n\r\n" );
-		if ( false === $pos ) {
-			return;
+		$head = rtrim( str_replace( "\r\n", "\n", self::$head ), "\n" );
+		if ( '' === $head ) {
+			throw new Exception( 'Missing header/body separator' ); // not HTTP, or only its oldest version
 		}
-		$head = str_replace( "\r\n", "\n", substr( $raw, 0, $pos ) );
-		$head = preg_replace( '/\n[ \t]/', ' ', $head );
+		if ( ! self::$head_done ) {
+			throw new Exception( 'cURL error 52: The connection was closed before the end of the headers.' ); // curl does not see this as an error
+		}
 		$kept = array();
-		foreach ( explode( "\n", $head ) as $line ) {
-			$colon = strpos( $line, ':' );
-			if ( false !== $colon && 'content-encoding' === strtolower( trim( substr( $line, 0, $colon ) ) ) ) {
-				continue;
+		foreach ( explode( "\n", preg_replace( '/\n[ \t]/', ' ', $head ) ) as $line ) {
+			$name = strtolower( trim( strstr( $line, ':', true ) ) );
+			if ( $kept && '' === $name ) {
+				continue; // not a header: Requests would log a PHP warning for each
 			}
-			$kept[] = $line;
+			if ( ! in_array( $name, array( 'content-encoding', 'transfer-encoding', 'set-cookie' ), true ) ) {
+				$kept[] = $line;
+			}
 		}
-		$raw = implode( "\r\n", $kept ) . "\r\n\r\n" . substr( $raw, $pos + 4 );
+		$raw = implode( "\r\n", $kept ) . "\r\n\r\n" . self::$body;
 	}
 
 	/** Let WordPress's own unsafe-URL check accept an admin-allowed internal host. */
@@ -1001,11 +1207,16 @@ class xml_rpc_validator_utils {
 	const MAX_ENTRY  = 32768;  // largest single log entry
 	const MAX_REDACT = 65536;  // most text that redact() searches; the page never shows more of one text
 
+	const MAX_REDACT_SECONDS = 1; // for all searches of one request
+
 	var $validator_logging = 1;
 	var $logging_buffer = '';
 	var $sensitive_strings = array();
 	var $xml_rpc_validator_errors = null;
 	private $truncated = false;
+	private $redact_seconds = 0;
+	private $needles = array();     // what redact() looks for
+	private $needles_of = array();  // the passwords that these belong to
 
 	function __construct() {
 		$this->xml_rpc_validator_errors = array(
@@ -1075,16 +1286,34 @@ class xml_rpc_validator_utils {
 		return strtolower( $match[0] );
 	}
 
-	/** $msg without the passwords. Text beyond MAX_REDACT bytes is left out. */
-	function redact( $msg ) {
-		if ( empty( $this->sensitive_strings ) ) {
-			return $msg;
+	private static function upper_json_match( $match ) {
+		return '\\u' . strtoupper( $match[1] );
+	}
+
+	/** A text as it can look inside of a JSON string: "/" or "\/", and letters or \u00eb. */
+	private static function json_forms( $text ) {
+		$forms = array();
+		foreach ( array( 0, JSON_HEX_TAG, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT ) as $hex ) {
+			foreach ( array( 0, JSON_UNESCAPED_SLASHES, JSON_UNESCAPED_UNICODE, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ) as $unescaped ) {
+				$json = json_encode( $text, $hex | $unescaped );
+				if ( is_string( $json ) ) {
+					$json    = substr( $json, 1, -1 );
+					$forms[] = $json;
+					$forms[] = preg_replace_callback( '/\\\\u[0-9A-F]{4}/i', array( __CLASS__, 'lower_match' ), $json );
+					$forms[] = preg_replace_callback( '/\\\\u([0-9A-F]{4})/i', array( __CLASS__, 'upper_json_match' ), $json );
+				}
+			}
 		}
+		return array_unique( $forms );
+	}
+
+	/** All the ways in which a site may write these passwords, the longest first. */
+	private static function forms_of( $passwords ) {
 		// WordPress shows application passwords in groups and accepts them with any or
 		// no space between the groups, so a site may send one back like that. Plain
 		// text forms only: a pattern would let a hostile site keep PHP busy for minutes.
-		$secrets = $this->sensitive_strings;
-		foreach ( $this->sensitive_strings as $secret ) {
+		$secrets = $passwords;
+		foreach ( $passwords as $secret ) {
 			$words = preg_split( '/\s+/', trim( $secret ) );
 			if ( count( $words ) > 1 && strlen( implode( '', $words ) ) >= 8 ) {
 				foreach ( array( '', ' ', "\t", "\xC2\xA0", '&nbsp;' ) as $space ) {
@@ -1094,8 +1323,11 @@ class xml_rpc_validator_utils {
 		}
 		$needles = array();
 		foreach ( $secrets as $secret ) {
-			$forms = array(
+			$slashed = addslashes( $secret ); // as WordPress keeps what it receives
+			$forms   = array(
 				$secret,
+				$slashed,
+				addcslashes( $secret, "'\\" ), // var_export()
 				htmlspecialchars( $secret, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8' ),
 				htmlspecialchars( $secret, ENT_COMPAT | ENT_HTML401, 'UTF-8' ),
 				htmlspecialchars( $secret, ENT_NOQUOTES, 'UTF-8' ),
@@ -1106,6 +1338,12 @@ class xml_rpc_validator_utils {
 				strtr( rawurlencode( $secret ), array( '%21' => '!', '%27' => "'", '%28' => '(', '%29' => ')', '%2A' => '*' ) ),
 				strtr( urlencode( $secret ), array( '%2A' => '*', '%7E' => '~' ) ),
 			);
+			foreach ( array_unique( array( $secret, $slashed, base64_encode( $secret ) ) ) as $text ) {
+				foreach ( self::json_forms( $text ) as $json ) {
+					$forms[] = $json;
+					$forms[] = htmlspecialchars( $json, ENT_QUOTES, 'UTF-8' ); // in an HTML attribute
+				}
+			}
 			foreach ( $forms as $form ) {
 				if ( '' !== $form ) {
 					$needles[ $form ] = true;
@@ -1114,19 +1352,48 @@ class xml_rpc_validator_utils {
 				}
 			}
 		}
-		$needles = array_keys( $needles );
+		$needles = array_map( 'strval', array_keys( $needles ) );
 		usort(
 			$needles,
 			function ( $a, $b ) {
 				return strlen( $b ) - strlen( $a );
 			}
 		);
+		return $needles;
+	}
+
+	/**
+	 * $msg without the passwords. Text beyond MAX_REDACT bytes is left out, and all
+	 * of it once the searches took MAX_REDACT_SECONDS in total: a visitor who also
+	 * owns the site can choose a password and replies that make every search slow.
+	 */
+	function redact( $msg ) {
+		if ( empty( $this->sensitive_strings ) || '' === (string) $msg ) {
+			return $msg;
+		}
+		if ( $this->redact_seconds > self::MAX_REDACT_SECONDS ) {
+			return '[...left out]';
+		}
+		$start = microtime( true );
+		if ( $this->needles_of !== $this->sensitive_strings ) {
+			$this->needles_of = $this->sensitive_strings;
+			$this->needles    = self::forms_of( $this->sensitive_strings );
+		}
+		$needles = $this->needles;
 		// Searching takes time for every byte, and a site chooses how much it sends.
 		// The cut can leave the start of a password at the end, which the search
 		// does not find: drop as much as the longest form of a password.
 		$longest = strlen( $needles[0] );
 		$cut     = strlen( $msg ) > self::MAX_REDACT + $longest;
-		$msg     = str_replace( $needles, '[REDACTED]', $cut ? substr( $msg, 0, self::MAX_REDACT + $longest ) : $msg );
+		$msg     = $cut ? substr( $msg, 0, self::MAX_REDACT + $longest ) : (string) $msg;
+		$before  = $this->redact_seconds;
+		foreach ( $needles as $needle ) {
+			$msg                  = str_replace( $needle, '[REDACTED]', $msg );
+			$this->redact_seconds = $before + microtime( true ) - $start;
+			if ( $this->redact_seconds > self::MAX_REDACT_SECONDS ) {
+				return '[...left out]';
+			}
+		}
 		return $cut ? substr( $msg, 0, -$longest ) . "\n[...truncated]" : $msg;
 	}
 
@@ -1233,10 +1500,15 @@ function xml_rpc_validator_logXML( $io, $msg ) {
  * ------------------------------------------------------------------------- */
 
 class Blog_Validator {
+
+	/** Most blogs that step 2 lists. */
+	const MAX_BLOGS = 1000;
+
 	var $site_URL;
 	var $xmlrpc_endpoint_URL;
 
 	var $userBlogs;
+	var $more_blogs = false; // the account has more than MAX_BLOGS
 	var $userBlogsErrors = array();
 
 	/** Findings that do not stop the apps from working. */
@@ -1250,11 +1522,14 @@ class Blog_Validator {
 
 	var $user_agent = XMLRPC_VALIDATOR_USER_AGENT;
 
-	/** Final URL of the last downloadContent() call, after redirects. */
-	var $last_url = '';
+	/** The address of the site, without a slash at the end. See find_addresses(). */
+	private $base_url = '';
 
-	/** The page that is searched for the RSD link. */
+	/** The page that is searched for the links to the RSD document and the REST API. */
 	private $home_url = '';
+
+	/** That page, or the error, once it was requested. */
+	private $home_page = null;
 
 	/** Whether the last list of methods came with a blank line before the XML. */
 	private $blank_line = false;
@@ -1283,6 +1558,45 @@ class Blog_Validator {
 		// Strip control characters (incl. CR/LF) so a crafted value cannot inject headers.
 		$ua               = preg_replace( '/[\x00-\x1F\x7F]/', '', (string) $ua );
 		$this->user_agent = ( '' === trim( $ua ) ) ? XMLRPC_VALIDATOR_USER_AGENT : substr( $ua, 0, 512 );
+	}
+
+	/** Work out the address of the site and of its home page from what was entered. */
+	private function find_addresses() {
+		if ( '' !== $this->home_url ) {
+			return;
+		}
+		$this->home_url = $this->site_URL;
+		$this->base_url = rtrim( preg_replace( '/[?#].*$/s', '', $this->site_URL ), ' /' );
+		// People also paste the address of the dashboard, the login page or the endpoint.
+		if ( preg_match( '#^([a-z]+://[^/]+(?:/.*?)?)/(?:wp-admin(?:/.*)?|wp-login\.php|xmlrpc\.php(?:/.*)?)$#i', $this->base_url, $m ) ) {
+			$this->base_url = $m[1];
+			$this->home_url = $m[1] . '/';
+		}
+	}
+
+	/** The address of the site, without a slash at the end. */
+	function base_url() {
+		$this->find_addresses();
+		return $this->base_url;
+	}
+
+	/**
+	 * The site's home page, downloaded once per check.
+	 *
+	 * @return array|WP_Error Response with any HTTP status, see fetch().
+	 */
+	function home_page() {
+		if ( null === $this->home_page ) {
+			$this->find_addresses();
+			xml_rpc_validator_logIO( 'O', 'The validator is downloading the HTML page from ' . $this->home_url );
+			$this->home_page = $this->fetch( $this->home_url, array( 'Accept' => 'text/html' ) );
+		}
+		return $this->home_page;
+	}
+
+	/** Whether an HTTP username was entered. */
+	function has_http_credentials() {
+		return '' !== $this->HTTP_auth_user_login;
 	}
 
 	/** Basic-auth header for $url, or null when credentials must not go there. */
@@ -1366,12 +1680,16 @@ class Blog_Validator {
 		}
 		$blogs = array();
 		foreach ( $result as $blog ) {
-			if ( ! is_array( $blog ) || ! isset( $blog['xmlrpc'] ) || ! is_string( $blog['xmlrpc'] ) || '' === $blog['xmlrpc'] ) {
+			if ( ! is_array( $blog ) || ! isset( $blog['xmlrpc'] ) || ! is_string( $blog['xmlrpc'] ) || '' === $blog['xmlrpc'] || strlen( $blog['xmlrpc'] ) > XMLRPC_VALIDATOR_MAX_URL_BYTES ) {
 				continue;
+			}
+			if ( count( $blogs ) >= self::MAX_BLOGS ) {
+				$this->more_blogs = true;
+				break;
 			}
 			$blogs[] = array(
 				'xmlrpc'   => $blog['xmlrpc'],
-				'blogName' => ( isset( $blog['blogName'] ) && is_scalar( $blog['blogName'] ) ) ? (string) $blog['blogName'] : '',
+				'blogName' => ( isset( $blog['blogName'] ) && is_scalar( $blog['blogName'] ) ) ? mb_substr( (string) $blog['blogName'], 0, 200, 'UTF-8' ) : '',
 			);
 		}
 		$this->userBlogs = $blogs;
@@ -1407,15 +1725,11 @@ class Blog_Validator {
 			xml_rpc_validator_logIO( 'O', "The string 'xmlrpc.php' found in the input URL '" . $this->site_URL . "'. The validator will use the input URL as-is, without launching the XML-RPC discovery process." );
 		} else {
 			xml_rpc_validator_logIO( 'O', "The validator will start the XML-RPC discovery process by using the URL '" . $this->site_URL . "' as base URL." );
-			$this->home_url = $this->site_URL;
-			$base           = rtrim( preg_replace( '/[?#].*$/s', '', $this->site_URL ), ' /' );
-			// People also paste the address of the dashboard or the login page.
-			if ( preg_match( '#^([a-z]+://[^/]+(?:/.*?)?)/(?:wp-admin(?:/.*)?|wp-login\.php)$#i', $base, $m ) ) {
-				$base           = $m[1];
-				$this->home_url = $base . '/';
-				xml_rpc_validator_logIO( 'O', 'This is an address inside WordPress. The validator uses the site address ' . $base . ' instead.' );
+			$this->find_addresses();
+			if ( $this->home_url !== $this->site_URL ) {
+				xml_rpc_validator_logIO( 'O', 'This is an address inside WordPress. The validator uses the site address ' . $this->base_url . ' instead.' );
 			}
-			$guess = $base . '/xmlrpc.php';
+			$guess = $this->base_url . '/xmlrpc.php';
 			xml_rpc_validator_logIO( 'O', 'The validator is going to the test following URL: ' . $guess . ' by doing the XML-RPC call system.listMethods on it.' );
 			$methods = $this->list_methods( $guess );
 
@@ -1522,45 +1836,32 @@ class Blog_Validator {
 	private function find_rsd_document_url() {
 		global $xml_rpc_validator_errors;
 		$rsdURL = null;
-		xml_rpc_validator_logIO( 'O', 'The validator is downloading the HTML page from ' . $this->home_url );
 		xml_rpc_validator_logIO( 'O', 'NOTE: WordPress sites normally include an RSD (Really Simple Discovery) link in their HTML <head> section, even if XML-RPC is later blocked by security plugins.' );
 
-		$response = $this->downloadContent( $this->home_url, array( 'Accept' => 'text/html' ), 'home' );
+		$response = $this->home_page();
 		if ( is_wp_error( $response ) ) {
 			return $response;
 		}
-		$page_url = '' !== $this->last_url ? $this->last_url : $this->home_url;
-		$body     = (string) wp_remote_retrieve_body( $response );
+		if ( 200 !== (int) wp_remote_retrieve_response_code( $response ) ) {
+			return $this->http_error( $response, 'home' );
+		}
 
-		if ( '' !== trim( $body ) ) {
-			xml_rpc_validator_logIO( 'O', 'Parsing the HTML response document trying to match the RSD Endpoint declaration...' );
-			xml_rpc_validator_logIO( 'O', 'Looking for: <link rel="EditURI" type="application/rsd+xml" title="RSD" href="..."> in HTML <head>' );
-			$previous = libxml_use_internal_errors( true );
-			try {
-				$dom = new DOMDocument();
-				$dom->loadHTML( $body, LIBXML_NONET );
-				$xpath = new DOMXPath( $dom );
-				$hrefs = $xpath->evaluate( '/html/head/link[@rel = "EditURI" and @type="application/rsd+xml" and @title="RSD"]' );
-				if ( $hrefs instanceof DOMNodeList ) {
-					foreach ( $hrefs as $href ) {
-						$rsdURL = $href->getAttribute( 'href' );
-					}
-				}
-			} catch ( Throwable $e ) {
-				$rsdURL = null;
-			} finally {
-				libxml_clear_errors();
-				libxml_use_internal_errors( $previous );
+		xml_rpc_validator_logIO( 'O', 'Parsing the HTML response document trying to match the RSD Endpoint declaration...' );
+		xml_rpc_validator_logIO( 'O', 'Looking for: <link rel="EditURI" type="application/rsd+xml" title="RSD" href="..."> in HTML <head>' );
+		$xpath = xml_rpc_validator_html_xpath( wp_remote_retrieve_body( $response ) );
+		if ( $xpath ) {
+			foreach ( $xpath->query( '/html/head/link[@rel = "EditURI" and @type="application/rsd+xml" and @title="RSD"]' ) as $link ) {
+				$rsdURL = $link->getAttribute( 'href' );
 			}
 		}
 
 		$rsdURL = is_string( $rsdURL ) ? trim( $rsdURL ) : '';
-		if ( '' === $rsdURL || strlen( $rsdURL ) > 2048 ) {
+		if ( '' === $rsdURL || strlen( $rsdURL ) > XMLRPC_VALIDATOR_MAX_URL_BYTES ) {
 			$error_obj = $xml_rpc_validator_errors['NO_RSD_FOUND'];
 			xml_rpc_validator_logIO( 'O', 'RSD document link NOT found in HTML! The site may have security plugins that remove RSD references.' );
 			return new WP_Error( $error_obj['code'], $error_obj['message'] );
 		}
-		$rsdURL = xml_rpc_validator_make_absolute_url( $rsdURL, $page_url );
+		$rsdURL = xml_rpc_validator_make_absolute_url( $rsdURL, $response['xrv_url'] );
 
 		xml_rpc_validator_logIO( 'O', 'RSD link found in HTML (this is normal for WordPress): ' . $rsdURL );
 		xml_rpc_validator_logIO( 'O', "IMPORTANT: Finding the RSD link doesn't mean XML-RPC is actually accessible - we'll verify next..." );
@@ -1578,7 +1879,7 @@ class Blog_Validator {
 			xml_rpc_validator_logIO( 'O', 'Failed to retrieve RSD document - endpoint may be blocked' );
 			return $response;
 		}
-		$rsd_final_url = '' !== $this->last_url ? $this->last_url : $rsdURL;
+		$rsd_final_url = $response['xrv_url'];
 
 		$content_type = xml_rpc_validator_header_value( $response, 'content-type' );
 		if ( false === stripos( $content_type, 'text/xml' ) && false === stripos( $content_type, 'application/xml' ) && false === stripos( $content_type, 'application/rsd+xml' ) ) {
@@ -1599,16 +1900,22 @@ class Blog_Validator {
 		}
 		// A genuine RSD document is plain UTF-8 without a DTD. Refuse anything else
 		// before parsing: entity references in attributes are expanded outside
-		// PHP's memory limit, and UTF-16 would hide a DTD from a byte search.
+		// PHP's memory limit, and UTF-16 would hide a DTD from a byte search. It is
+		// also about 1 KB long: megabytes of namespaces keep the parser busy.
+		if ( strlen( $body ) > 65536 ) {
+			$error_obj = $xml_rpc_validator_errors['MALFORMED_RSD'];
+			xml_rpc_validator_logIO( 'O', 'The RSD document is longer than 64 KB, which a WordPress RSD document never is. Refusing to parse it.' );
+			return new WP_Error( $error_obj['code'], __( 'The RSD document is too long.' ) );
+		}
 		if ( ! xml_rpc_validator_xml_is_plain( $body ) ) {
 			xml_rpc_validator_logIO(
 				'O',
 				xml_rpc_validator_xml_is_plain( $body, false )
 					? 'The RSD document declares a character encoding that could hide markup from the safety checks (only UTF-8 and other ASCII-compatible encodings are accepted). Refusing to parse it.'
-					: 'The RSD document contains a document type declaration (DTD) or control characters, which a WordPress RSD document never has. Refusing to parse it.'
+					: 'The RSD document contains a document type declaration (DTD), control characters or an element with very many attributes, which a WordPress RSD document never has. Refusing to parse it.'
 			);
 			$error_obj = $xml_rpc_validator_errors['MALFORMED_RSD'];
-			return new WP_Error( $error_obj['code'], __( 'The RSD document contains a document type declaration (DTD), which is not allowed.' ) );
+			return new WP_Error( $error_obj['code'], __( 'The RSD document contains something that is not allowed, such as a document type declaration (DTD).' ) );
 		}
 
 		xml_rpc_validator_logIO( 'O', 'Parsing the RSD XML document for WordPress API endpoint...' );
@@ -1633,7 +1940,7 @@ class Blog_Validator {
 		}
 
 		$xmlrpcURL = is_string( $xmlrpcURL ) ? trim( $xmlrpcURL ) : '';
-		if ( '' === $xmlrpcURL || strlen( $xmlrpcURL ) > 2048 ) {
+		if ( '' === $xmlrpcURL || strlen( $xmlrpcURL ) > XMLRPC_VALIDATOR_MAX_URL_BYTES ) {
 			$error_obj = $xml_rpc_validator_errors['NO_XMLRPC_IN_RSD_FOUND'];
 			xml_rpc_validator_logIO( 'O', 'No XML-RPC endpoint found in RSD document' );
 			return new WP_Error( $error_obj['code'], $error_obj['message'] );
@@ -1644,13 +1951,40 @@ class Blog_Validator {
 		return $xmlrpcURL;
 	}
 
+	/** GET a page that must exist: any status other than 200 is an error. */
+	private function downloadContent( $URL, $args, $what ) {
+		$response = $this->fetch( $URL, $args );
+		if ( is_wp_error( $response ) || 200 === (int) wp_remote_retrieve_response_code( $response ) ) {
+			return $response;
+		}
+		return $this->http_error( $response, $what );
+	}
+
+	/**
+	 * The error for a response that is not what was needed.
+	 *
+	 * @param array  $response From fetch().
+	 * @param string $what     What was requested: endpoint, home, rsd or api.
+	 */
+	function http_error( $response, $what ) {
+		$code = (int) wp_remote_retrieve_response_code( $response );
+		return new WP_Error(
+			$code ? $code : 'http_error',
+			(string) wp_remote_retrieve_response_message( $response ),
+			array( 'xrv_context' => XML_RPC_Validator_Diagnosis::context( $response, $what, $response['xrv_url'], $response['xrv_sent'] ) )
+		);
+	}
+
 	/**
 	 * GET a page, following up to 3 redirects. Every hop is checked and pinned by
 	 * XML_RPC_Validator_HTTP; Basic credentials only go to the site the user
 	 * entered; https-to-http downgrades are refused.
+	 *
+	 * @return array|WP_Error WP_Http response with any status, plus "xrv_url" (the
+	 *                        address after redirects) and "xrv_sent" (whether that
+	 *                        address got the Basic credentials), or an error.
 	 */
-	private function downloadContent( $URL, $args, $what ) {
-		$this->last_url = '';
+	function fetch( $URL, $args = array() ) {
 		xml_rpc_validator_logIO( 'I', 'Doing a simple HTTP GET request on the following URL ' . $URL );
 
 		$extra_headers = is_array( $args ) ? $args : array();
@@ -1680,6 +2014,10 @@ class Blog_Validator {
 			$location = xml_rpc_validator_header_value( $response, 'location' );
 			if ( $code >= 300 && $code < 400 && '' !== $location && $hop < $max_hops ) {
 				$next = xml_rpc_validator_make_absolute_url( $location, $current );
+				if ( strlen( $next ) > XMLRPC_VALIDATOR_MAX_URL_BYTES ) {
+					xml_rpc_validator_logIO( 'O', 'Not following a redirect (' . $code . ') to a very long address.' );
+					break;
+				}
 				if ( 'https' === strtolower( (string) wp_parse_url( $current, PHP_URL_SCHEME ) ) && 'http' === strtolower( (string) wp_parse_url( $next, PHP_URL_SCHEME ) ) ) {
 					xml_rpc_validator_logIO( 'O', 'Refusing to follow a redirect from HTTPS to plain HTTP: ' . $next );
 					return new WP_Error( 'insecure_redirect', __( 'The site redirected from HTTPS to plain HTTP, which the validator does not follow.' ) );
@@ -1690,7 +2028,6 @@ class Blog_Validator {
 			}
 			break;
 		}
-		$this->last_url = $current;
 
 		xml_rpc_validator_logIO( 'O', "HTTP Response Headers:\n" . xml_rpc_validator_format_headers( wp_remote_retrieve_headers( $response ) ) );
 		xml_rpc_validator_logIO( 'O', 'HTTP Response Code: ' . $code . ' ' . wp_remote_retrieve_response_message( $response ) );
@@ -1699,13 +2036,8 @@ class Blog_Validator {
 			xml_rpc_validator_logIO( 'O', 'WARNING: Server returned redirect headers - content may not be authentic' );
 		}
 
-		if ( 200 !== $code ) {
-			return new WP_Error(
-				$code ? $code : 'http_error',
-				(string) wp_remote_retrieve_response_message( $response ),
-				array( 'xrv_context' => XML_RPC_Validator_Diagnosis::context( $response, $what, $current, isset( $headers['Authorization'] ) ) )
-			);
-		}
+		$response['xrv_url']  = $current;
+		$response['xrv_sent'] = isset( $headers['Authorization'] );
 		return $response;
 	}
 
@@ -1749,7 +2081,12 @@ class Blog_Validator {
 			'blogger.getPost', 'blogger.getUserInfo', 'blogger.getUsersBlogs',
 		);
 
-		$missing_older = array_diff( $older, $methods );
+		// Not array_diff(): with names chosen by a hostile site it needs many seconds.
+		$is_missing = function ( $name ) use ( $methods ) {
+			return ! in_array( $name, $methods, true );
+		};
+
+		$missing_older = array_filter( $older, $is_missing );
 		if ( $missing_older ) {
 			xml_rpc_validator_logIO( 'O', "The following older XML-RPC methods are missing on the server:\n" . implode( "\n", $missing_older ) );
 			$this->warnings[] = sprintf(
@@ -1761,7 +2098,7 @@ class Blog_Validator {
 		if ( $this->blank_line ) {
 			$this->warnings[] = __( 'There is a blank line before the XML-RPC reply. Some apps and tools cannot read that. It usually comes from a plugin or theme file.' );
 		}
-		$missing = array_diff( $needed, $methods );
+		$missing = array_filter( $needed, $is_missing );
 		if ( $missing ) {
 			xml_rpc_validator_logIO( 'O', "The following XML-RPC methods, which the WordPress apps use, are missing on the server:\n" . implode( "\n", $missing ) );
 			$error_obj = $xml_rpc_validator_errors['MISSING_XMLRPC_METHODS'];
@@ -1807,6 +2144,50 @@ class Blog_Validator {
 /* ------------------------------------------------------------------------- *
  * XML-RPC client
  * ------------------------------------------------------------------------- */
+
+/**
+ * WordPress's parser for XML-RPC replies, but it stops at replies that no site
+ * sends unless it means harm: a struct with more than 5,000 names, which can be
+ * chosen so that PHP needs seconds to store them, and names and values that do not
+ * belong together, for which PHP writes one warning each to the error log.
+ * The exception is caught in wp_xmlrpc_client::parse().
+ */
+class XML_RPC_Validator_Message extends IXR_Message {
+
+	/** For each open struct how many names it has and whether the last one is in use. Null for an array. */
+	private $open = array();
+
+	function tag_open( $parser, $tag, $attr ) {
+		if ( 'struct' === $tag ) {
+			$this->open[] = array( 'names' => 0, 'named' => false );
+		} elseif ( 'data' === $tag ) {
+			$this->open[] = null;
+		}
+		parent::tag_open( $parser, $tag, $attr );
+	}
+
+	function tag_close( $parser, $tag ) {
+		if ( 'struct' === $tag || 'data' === $tag ) {
+			array_pop( $this->open );
+		}
+		$last   = count( $this->open ) - 1;
+		$struct = $last < 0 ? null : $this->open[ $last ];
+		if ( 'name' === $tag ) {
+			$ok = $struct && ! $struct['named'] && $struct['names'] < 5000;
+		} else {
+			$ok = $struct ? $struct['named'] : 'member' !== $tag;
+		}
+		if ( ! $ok ) {
+			throw new Exception( 'A struct with too many names, or with names and values that do not match.' );
+		}
+		if ( 'name' === $tag ) {
+			$this->open[ $last ] = array( 'names' => $struct['names'] + 1, 'named' => true );
+		} elseif ( 'member' === $tag ) {
+			$this->open[ $last ]['named'] = false;
+		}
+		parent::tag_close( $parser, $tag );
+	}
+}
 
 class wp_xmlrpc_client {
 
@@ -1919,7 +2300,7 @@ class wp_xmlrpc_client {
 			return $this->error;
 		}
 
-		// WordPress cuts the reply at this size, and a cut reply is never valid XML.
+		// Longer replies are cut at this size, and a cut reply is never valid XML.
 		if ( strlen( $body ) >= XMLRPC_VALIDATOR_MAX_RESPONSE_BYTES && ( $is_xml || false !== strpos( $contents, '<methodResponse' ) ) ) {
 			$this->error = new WP_Error( 'reply_too_large', __( 'The reply is larger than the validator reads.' ) );
 			return $this->error;
@@ -1984,7 +2365,7 @@ class wp_xmlrpc_client {
 
 		$malformed = $xml_rpc_validator_errors['XMLRPC_RESPONSE_MALFORMED_2'];
 		if ( ! xml_rpc_validator_xml_is_plain( $contents, false ) ) {
-			$this->error = new WP_Error( $malformed['code'], $malformed['message'], 'The response contains a document type declaration (<!DOCTYPE or <!ENTITY>), which a WordPress XML-RPC response never has.' );
+			$this->error = new WP_Error( $malformed['code'], $malformed['message'], 'The response contains a document type declaration (<!DOCTYPE or <!ENTITY>), control characters or an element with very many attributes, which a WordPress XML-RPC response never has.' );
 			return $this->error;
 		}
 		if ( ! $this->parse( $contents ) ) {
@@ -2020,7 +2401,7 @@ class wp_xmlrpc_client {
 		// tags or categories exceeds. The size of the reply is limited already.
 		add_filter( 'xmlrpc_element_limit', '__return_zero', PHP_INT_MAX );
 		try {
-			$this->message = new IXR_Message( $contents );
+			$this->message = new XML_RPC_Validator_Message( $contents );
 			return (bool) $this->message->parse();
 		} catch ( Throwable $e ) {
 			return false;
@@ -2086,7 +2467,6 @@ class wp_xmlrpc_client {
  * Shared instances (global even if this file is included inside a function)
  * ------------------------------------------------------------------------- */
 
-global $ua_info, $xml_rpc_validator_utils, $xml_rpc_validator_errors;
-$ua_info                  = new UserAgentInfo();
+global $xml_rpc_validator_utils, $xml_rpc_validator_errors;
 $xml_rpc_validator_utils  = new xml_rpc_validator_utils();
 $xml_rpc_validator_errors = $xml_rpc_validator_utils->xml_rpc_validator_errors;

@@ -2,7 +2,8 @@
 /**
  * Template for the validator page (selected by xml_rpc_validator_page_template()).
  *
- * Flow: home form -> check_step1 (discover + validate the endpoint) ->
+ * Flow: home form -> check_step1 (discover + validate the endpoint, then look for
+ * the sign-in that the current WordPress apps use) ->
  * check_step2 (sign in, list blogs) -> deep test via AJAX.
  * Every step that makes outbound requests needs a POST with a valid nonce and
  * is rate limited. A link with ?auto_check=true&site_url=... pre-fills the home
@@ -11,7 +12,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-global $xml_rpc_validator_utils, $ua_info;
+global $xml_rpc_validator_utils;
 require_once __DIR__ . '/commons.php';
 
 if ( ! defined( 'DONOTCACHEPAGE' ) ) {
@@ -66,6 +67,61 @@ $xrv_actions = function ( $report = '' ) {
 	<?php
 };
 
+/**
+ * The result of XML_RPC_Validator_App_Sign_In::check().
+ *
+ * @param array|WP_Error  $app     That result.
+ * @param string|WP_Error $xmlrpc  The result of the XML-RPC check.
+ * @param bool            $has_401 Whether an HTTP username was entered.
+ */
+$xrv_app_result = function ( $app, $xmlrpc, $has_401 ) {
+	?>
+	<h2 class="xrv-part"><?php esc_html_e( 'App sign-in' ); ?></h2>
+	<?php
+	if ( XML_RPC_Validator_Diagnosis::is_same_failure( $xmlrpc, $app ) ) :
+		?>
+		<div class="xrv-result xrv-warning" id="xrv_app"><?php esc_html_e( 'This could not be checked, for the same reason.' ); ?></div>
+		<?php
+	elseif ( is_wp_error( $app ) ) :
+		$unclear = XML_RPC_Validator_Diagnosis::is_inconclusive( $app );
+		?>
+		<div class="xrv-result <?php echo $unclear ? 'xrv-warning' : 'xrv-failed'; ?>" id="xrv_app" data-xrv-code="<?php echo esc_attr( XML_RPC_Validator_Diagnosis::line( $app->get_error_code(), 80 ) ); ?>">
+			<?php echo XML_RPC_Validator_Diagnosis::html( $app, 'app' ); // Escaped inside html(). ?>
+			<?php if ( ! $unclear ) : ?>
+			<div class="xrv-text"><?php esc_html_e( 'The current WordPress apps sign in this way, so they may not be able to connect until this is solved.' ); ?>
+				<?php
+				if ( ! is_wp_error( $xmlrpc ) ) {
+					esc_html_e( 'XML-RPC is reachable, so other apps and services that use it may still be able to connect.' );
+				}
+				?>
+			</div>
+			<?php endif; ?>
+		</div>
+		<?php
+	elseif ( 'wordpress.com' === $app['type'] ) :
+		?>
+		<div class="xrv-result xrv-passed" id="xrv_app">
+			<strong class="xrv-title"><?php esc_html_e( 'The apps sign in with a WordPress.com account' ); ?></strong>
+			<div class="xrv-text"><?php esc_html_e( 'This site is on WordPress.com. In the app, choose to continue with WordPress.com and use the account that the site belongs to.' ); ?></div>
+		</div>
+		<?php
+	else :
+		?>
+		<div class="xrv-result xrv-passed" id="xrv_app">
+			<strong class="xrv-title"><?php esc_html_e( 'The site offers the sign-in that the apps use' ); ?></strong>
+			<div class="xrv-text"><?php esc_html_e( 'The current WordPress apps sign in with an application password. For that they open this page, where you approve the app:' ); ?> <em><?php echo xml_rpc_validator_esc( XML_RPC_Validator_Diagnosis::line( $app['authorize'], 300 ) ); ?></em></div>
+			<?php if ( $has_401 ) : ?>
+			<div class="xrv-text"><?php esc_html_e( 'You entered an HTTP username. If the server really asks for one, the apps cannot sign in: application passwords do not work together with a server password.' ); ?></div>
+			<?php endif; ?>
+			<?php if ( is_wp_error( $xmlrpc ) ) : ?>
+			<div class="xrv-text"><?php esc_html_e( 'Correct the XML-RPC problem as well: the app for iPhone and iPad still uses XML-RPC after signing in.' ); ?></div>
+			<?php endif; ?>
+			<div class="xrv-text"><?php esc_html_e( 'This check does not sign in. If the app still cannot connect after you approve it, ask your host whether the server removes the “Authorization” header from requests.' ); ?></div>
+		</div>
+		<?php
+	endif;
+};
+
 // Send a result page in one piece when the check is done. Otherwise the browser
 // swaps the form and its progress message for a blank page while the check runs.
 if ( 'home' !== $xrv_action ) {
@@ -83,7 +139,7 @@ if ( 'home' === $xrv_action ) :
 	?>
 	<form name="loginform" id="loginform" action="<?php echo esc_url( get_permalink( get_the_ID() ) ); ?>" method="post" onsubmit="return xml_rpc_validator.check_url() &amp;&amp; xml_rpc_validator.show_progress( this );">
 		<?php wp_nonce_field( 'checkstep1', 'name_of_nonce_field_checkstep1', false ); ?>
-		<p class="intro">Enter the address of a WordPress site to check that its XML-RPC endpoint is reachable and working.</p>
+		<p class="intro">Enter the address of a WordPress site to check that its XML-RPC endpoint works and that it offers the sign-in the WordPress apps use.</p>
 		<div class="tipcontainer"><span class="errortipwrap"><span class="errortiptext">Please Try Again</span></span></div>
 		<p>
 			<label for="site_url" title="Address of site to Validate">Address</label>
@@ -101,11 +157,10 @@ if ( 'home' === $xrv_action ) :
 				  <option selected="selected" value="">Custom User Agent</option>
 				  <option value="WordPress XML-RPC Client">WordPress XML-RPC Client</option>
 				<?php } ?>
-				  <option value="wp-android/2.6.4 (Android 4.3; en_US; samsung GT-I9505/jfltezh)">WordPress for Android</option>
-				  <option value="wp-iphone/4.8.1 (iPhone OS 8.1.3, iPad) Mobile">WordPress for iOS</option>
-				  <option value="wp-blackberry/1.6">WordPress for BlackBerry</option>
-				  <option value="wp-nokia/1.0">WordPress for Nokia</option>
-				  <option value="wp-windowsphone/1.5">WordPress for Windows Phone7</option>
+				  <?php // As sent by WordPress for Android 28.3 and WordPress for iOS 27.5 (December 2026). ?>
+				  <option value="Dalvik/2.1.0 (Linux; U; Android 16; Pixel 9 Build/BP2A.250605.031.A2) wp-android/28.3">WordPress for Android</option>
+				  <option value="Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 wp-iphone/27.5">WordPress for iPhone</option>
+				  <option value="Mozilla/5.0 (iPad; CPU OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 wp-iphone/27.5">WordPress for iPad</option>
 				</select>
 				<input type='text' name='user_agent' id='user_agent' class='input' value='<?php echo esc_attr( $has_ua ? $prefill_ua : 'WordPress XML-RPC Client/1.1' ); ?>' size='70' aria-label='<?php esc_attr_e( 'User Agent' ); ?>'/>
 			</p>
@@ -155,11 +210,11 @@ elseif ( 'check_step1' === $xrv_action ) :
 	$scheme_added       = false;
 	if ( ! wp_verify_nonce( xml_rpc_validator_post( 'name_of_nonce_field_checkstep1' ), 'checkstep1' ) ) {
 		$error = 'Sorry, your session expired. Please go back and try again.';
+	} elseif ( '' !== xml_rpc_validator_too_long() ) {
+		$error = xml_rpc_validator_too_long();
 	} else {
 		$unescaped_site_url = trim( xml_rpc_validator_post( 'site_url' ) );
-		if ( xml_rpc_validator_credentials_too_long() ) {
-			$error = __( 'Usernames and passwords longer than 256 bytes cannot be checked.' );
-		} elseif ( in_array( $unescaped_site_url, array( '', 'http://', 'https://', 'Enter a blog URL' ), true ) ) {
+		if ( in_array( $unescaped_site_url, array( '', 'http://', 'https://', 'Enter a blog URL' ), true ) ) {
 			$error = __( 'Please enter a blog URL' );
 		} else {
 			if ( ! preg_match( '#^[a-z][a-z0-9+.\-]*://#i', $unescaped_site_url ) ) {
@@ -258,10 +313,16 @@ elseif ( 'check_step1' === $xrv_action ) :
 			}
 		}
 
-		$xrv_report = XML_RPC_Validator_Diagnosis::report( $unescaped_site_url, $xmlrpcEndpointURL, $client->warnings, $user_agent_selected );
+		$https_address = $https_failed ? '' : XML_RPC_Validator_App_Sign_In::https_address( $unescaped_site_url );
+		$xrv_app       = XML_RPC_Validator_App_Sign_In::check( $client, '' !== $https_address ? $make_client( $https_address ) : null, ! is_wp_error( $xmlrpcEndpointURL ) );
+
+		$xrv_report = XML_RPC_Validator_Diagnosis::report( $unescaped_site_url, $xmlrpcEndpointURL, $client->warnings, $user_agent_selected, $xrv_app );
+		?>
+		<h2 class="xrv-part"><?php esc_html_e( 'XML-RPC' ); ?></h2>
+		<?php
 		if ( is_wp_error( $xmlrpcEndpointURL ) ) {
 			?>
-			<div class="xrv-result xrv-failed" data-xrv-code="<?php echo esc_attr( $xmlrpcEndpointURL->get_error_code() ); ?>">
+			<div class="xrv-result xrv-failed" data-xrv-code="<?php echo esc_attr( XML_RPC_Validator_Diagnosis::line( $xmlrpcEndpointURL->get_error_code(), 80 ) ); ?>">
 				<div class="xrv-site"><?php echo esc_html( $unescaped_site_url ); ?></div>
 				<?php
 				echo $xml_rpc_validator_utils->printErrors( $xmlrpcEndpointURL ); // Escaped inside printErrors().
@@ -271,6 +332,7 @@ elseif ( 'check_step1' === $xrv_action ) :
 				?>
 			</div>
 			<?php
+			$xrv_app_result( $xrv_app, $xmlrpcEndpointURL, $client->has_http_credentials() );
 			$xrv_actions( $xrv_report );
 		} else {
 			$endpoint_host   = (string) wp_parse_url( $xmlrpcEndpointURL, PHP_URL_HOST );
@@ -285,6 +347,7 @@ elseif ( 'check_step1' === $xrv_action ) :
 			<?php foreach ( $client->warnings as $xrv_warning ) : ?>
 			<div class="xrv-result xrv-warning"><?php echo esc_html( $xrv_warning ); ?></div>
 			<?php endforeach; ?>
+			<?php $xrv_app_result( $xrv_app, $xmlrpcEndpointURL, $client->has_http_credentials() ); ?>
 			<?php $xrv_actions( $xrv_report ); ?>
 			<form name="credentialInfoform" id="credentialInfoform" action="<?php echo esc_url( get_permalink( get_the_ID() ) ); ?>" method="post" autocomplete="off" onsubmit="return xml_rpc_validator.check_credentials() &amp;&amp; xml_rpc_validator.show_progress( this );">
 				<p>Please insert your credentials below to start a deep test of the blog.
@@ -335,8 +398,8 @@ elseif ( 'check_step2' === $xrv_action ) :
 		$error = 'Sorry, this check has expired. Please start it again.';
 	} elseif ( '' === $login || '' === $password ) {
 		$error = 'Please enter a username and password.';
-	} elseif ( xml_rpc_validator_credentials_too_long() ) {
-		$error = __( 'Usernames and passwords longer than 256 bytes cannot be checked.' );
+	} else {
+		$error = xml_rpc_validator_too_long();
 	}
 	if ( '' === $error ) {
 		$error = $xrv_gate(
@@ -372,7 +435,7 @@ elseif ( 'check_step2' === $xrv_action ) :
 
 		if ( is_wp_error( $basicCallsRes ) ) {
 			?>
-			<div class="xrv-result xrv-failed" data-xrv-code="<?php echo esc_attr( $basicCallsRes->get_error_code() ); ?>">
+			<div class="xrv-result xrv-failed" data-xrv-code="<?php echo esc_attr( XML_RPC_Validator_Diagnosis::line( $basicCallsRes->get_error_code(), 80 ) ); ?>">
 				<div class="xrv-site"><?php echo esc_html( $xmlrpc_url ); ?></div>
 				<?php echo $xml_rpc_validator_utils->printErrors( $basicCallsRes ); // Escaped inside printErrors(). ?>
 			</div>
@@ -406,6 +469,10 @@ elseif ( 'check_step2' === $xrv_action ) :
 				// the AJAX endpoint only accepts URLs that came from this list.
 				echo '<p style="margin-top:10px"><label><input type="radio" name="single_site_xmlrpc_url" value="' . esc_attr( $blog_url ) . '" data-token="' . esc_attr( xml_rpc_validator_endpoint_token( $blog_url ) ) . '"> ' . esc_html( $blog['blogName'] ) . ' - ' . esc_html( $blog_url ) . '</label>'
 					. ( $notes ? ' <em class="xrv-note">(' . esc_html( implode( '; ', $notes ) ) . ')</em>' : '' ) . '</p>';
+			}
+			if ( $client->more_blogs ) {
+				/* translators: %d: number of blogs. */
+				echo '<p class="xrv-note">' . esc_html( sprintf( __( 'Only the first %d blogs are listed. To test another one, check its own address.' ), count( $client->userBlogs ) ) ) . '</p>';
 			}
 			?>
 			<input type="hidden" name="xrv_user_login" id="xrv_user_login" value="<?php echo esc_attr( $login ); ?>"/>

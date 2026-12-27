@@ -7,8 +7,6 @@
 <title><?php echo esc_html( wp_get_document_title() ); ?></title>
 <?php endif; ?>
 <?php
-global $ua_info;
-
 $xrv_page_url = get_permalink( get_the_ID() );
 
 wp_enqueue_style( 'xml_rpc_validator_stylesheet', XMLRPC_VALIDATOR__PLUGIN_URL . '/xml-rpc-validator.css', array(), XMLRPC_VALIDATOR_VERSION );
@@ -25,15 +23,6 @@ wp_localize_script(
 	)
 );
 
-if ( $ua_info->is_blackbeberry() ) { ?>
-<!-- detected a BB device -->
-<meta name="HandheldFriendly" content="true" />
-<?php } elseif ( $ua_info->is_iphone_or_ipod() || $ua_info->is_android() || $ua_info->is_opera_mobile() ) { ?>
-<!-- detected an HighEnd device -->
-<?php } elseif ( $ua_info->is_WindowsPhone7() ) { ?>
-<!-- detected a Win7 device -->
-<?php
-}
 wp_head();
 ?>
 </head>

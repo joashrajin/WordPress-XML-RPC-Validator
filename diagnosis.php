@@ -21,7 +21,7 @@ final class XML_RPC_Validator_Diagnosis {
 	 * explanation can name the firewall instead of guessing.
 	 *
 	 * @param array  $response   WP_Http response.
-	 * @param string $what       What was requested: endpoint, home or rsd.
+	 * @param string $what       What was requested: endpoint, home, rsd or api.
 	 * @param string $url        The requested URL.
 	 * @param bool   $sent_basic Whether an HTTP username and password were sent.
 	 */
@@ -35,6 +35,7 @@ final class XML_RPC_Validator_Diagnosis {
 			'sent'     => (bool) $sent_basic,
 			'status'   => (int) wp_remote_retrieve_response_code( $response ),
 			'location' => self::line( xml_rpc_validator_header_value( $response, 'location' ), 300 ),
+			'too_long' => strlen( xml_rpc_validator_make_absolute_url( xml_rpc_validator_header_value( $response, 'location' ), $url ) ) > XMLRPC_VALIDATOR_MAX_URL_BYTES,
 			'password' => 1 === preg_match( '/(^|,)\s*(basic|digest|ntlm|negotiate)\b/i', $asks ),
 			'basic'    => 1 === preg_match( '/(^|,)\s*basic\b/i', $asks ),
 			'firewall' => self::firewall( $response, $body ),
@@ -106,6 +107,22 @@ final class XML_RPC_Validator_Diagnosis {
 		return ! self::error_context( $error ) && 1000000 === $error->get_error_code(); // NO_RSD_FOUND
 	}
 
+	/** True when something refused the request or the server failed. "Not found" and ordinary pages are not a refusal. */
+	public static function is_refusal( $error ) {
+		$context = self::error_context( $error );
+		$status  = self::http_status( $error );
+		return ( $status >= 400 && 404 !== $status && 410 !== $status ) || ( $status && in_array( $context['firewall'], array( 'cloudflare-challenge', 'bot-check' ), true ) );
+	}
+
+	/** True when a page could not be read, but other addresses of the same site may work. */
+	public static function is_about_one_page( $error ) {
+		if ( 'http_request_failed' !== $error->get_error_code() ) {
+			return in_array( $error->get_error_code(), array( 'insecure_redirect', 'unsafe_url_from_site', 'reply_too_large' ), true );
+		}
+		$number = self::curl_error( $error->get_error_message() );
+		return in_array( $number, array( 18, 23, 52, 56, 61, 92 ), true ) || ( 28 === $number && false !== stripos( $error->get_error_message(), 'operation timed out' ) );
+	}
+
 	/** Host and scheme before and after a redirect, or null when the error is not one. */
 	private static function redirect( $error ) {
 		$context = self::error_context( $error );
@@ -165,6 +182,8 @@ final class XML_RPC_Validator_Diagnosis {
 	/**
 	 * Explain an error.
 	 *
+	 * @param WP_Error $error
+	 * @param string   $check The check that failed: xmlrpc or app.
 	 * @return array {
 	 *     @type string   $title What went wrong, in one line.
 	 *     @type string   $text  What it means.
@@ -172,10 +191,12 @@ final class XML_RPC_Validator_Diagnosis {
 	 *     @type array    $link  Optional: url and label of a page that helps.
 	 * }
 	 */
-	public static function explain( $error ) {
+	public static function explain( $error, $check = 'xmlrpc' ) {
 		$context = self::error_context( $error );
 		$kind    = isset( $context['kind'] ) ? $context['kind'] : '';
-		if ( 'http' === $kind ) {
+		if ( 'app' === $check ) {
+			$found = self::explain_app( $error, $context, $kind );
+		} elseif ( 'http' === $kind ) {
 			$found = self::explain_http( $error, $context );
 		} elseif ( 'fault' === $kind ) {
 			$found = self::explain_fault( $error, isset( $context['method'] ) ? $context['method'] : '' );
@@ -193,13 +214,16 @@ final class XML_RPC_Validator_Diagnosis {
 		);
 	}
 
-	/** The site answered, but not with an XML-RPC reply. */
-	private static function explain_http( $error, $context ) {
+	/**
+	 * The site answered, but not with an XML-RPC reply.
+	 *
+	 * @param string $file What the owner of the site has to allow requests to.
+	 */
+	private static function explain_http( $error, $context, $file = 'xmlrpc.php' ) {
 		$status      = $context['status'];
 		$is_endpoint = 'endpoint' === $context['what'];
-		$file        = $is_endpoint ? 'xmlrpc.php' : __( 'the site' );
 
-		$firewall = self::explain_firewall( $context );
+		$firewall = self::explain_firewall( $context, $file );
 		if ( $firewall ) {
 			return $firewall;
 		}
@@ -233,6 +257,10 @@ final class XML_RPC_Validator_Diagnosis {
 			);
 		}
 		if ( $status >= 300 && $status < 400 && ! $is_endpoint ) {
+			$redirect = self::explain_one_redirect( $context, $file );
+			if ( $redirect ) {
+				return $redirect;
+			}
 			return array(
 				'title' => __( 'The site redirects too many times' ),
 				/* translators: %s: URL. */
@@ -258,7 +286,7 @@ final class XML_RPC_Validator_Diagnosis {
 				'title' => __( 'The site redirects the XML-RPC address' ),
 				'text'  => '' !== $context['location']
 					/* translators: %s: URL. */
-					? sprintf( __( 'Requests to xmlrpc.php are sent on to %s. Apps need an address that answers directly.' ), $context['location'] )
+					? sprintf( __( 'Requests to xmlrpc.php are sent on to %s. Apps need an address that answers directly.' ), self::line( $context['location'], 100 ) )
 					: __( 'Requests to xmlrpc.php are sent on to another address. Apps need an address that answers directly.' ),
 				'steps' => array(
 					__( 'If the redirect goes to your site’s main address, check that address instead.' ),
@@ -284,7 +312,8 @@ final class XML_RPC_Validator_Diagnosis {
 				'text'  => __( 'The server answered “too many requests”. The limit may apply to this validator only, or to the apps as well.' ),
 				'steps' => array(
 					__( 'Wait a few minutes and check again.' ),
-					__( 'If it keeps happening, ask your host what limit they set on xmlrpc.php.' ),
+					/* translators: %s: xmlrpc.php or /wp-json/. */
+					sprintf( __( 'If it keeps happening, ask your host what limit they set on %s.' ), $file ),
 				),
 			);
 		}
@@ -305,7 +334,7 @@ final class XML_RPC_Validator_Diagnosis {
 				/* translators: %d: HTTP status code. */
 				'title' => sprintf( __( 'The site has a server error (%d)' ), $status ),
 				/* translators: %s: xmlrpc.php, or "the site". */
-				'text'  => sprintf( __( 'The server failed while it was handling the request to %s. Usually a plugin, the theme or a server limit causes this.' ), $file ),
+				'text'  => sprintf( __( 'The server failed while it was handling the request to %s. Usually a plugin, the theme or a server limit causes this.' ), $is_endpoint ? 'xmlrpc.php' : __( 'the site' ) ),
 				'steps' => array(
 					__( 'Check again in a few minutes, in case the site is being updated.' ),
 					__( 'Ask your host for the PHP error log at the time of this check.' ),
@@ -332,7 +361,7 @@ final class XML_RPC_Validator_Diagnosis {
 				__( 'If you find neither, ask your host to allow POST requests to xmlrpc.php.' ),
 			);
 			if ( $also_cloudflare ) {
-				array_unshift( $steps, self::cloudflare_events_step( $context ) );
+				array_unshift( $steps, self::cloudflare_events_step( $context, $file ) );
 			}
 			return array(
 				'title' => $is_endpoint
@@ -349,8 +378,36 @@ final class XML_RPC_Validator_Diagnosis {
 		return self::unknown( $error );
 	}
 
+	/** A redirect that was not followed, or null when it is only the last one of too many. */
+	private static function explain_one_redirect( $context, $file ) {
+		if ( '' === $context['location'] ) {
+			return array(
+				/* translators: %d: HTTP status code. */
+				'title' => sprintf( __( 'The site’s redirect leads nowhere (%d)' ), $context['status'] ),
+				'text'  => __( 'The site answered with a redirect, but did not say which address to use instead.' ),
+				'steps' => array(
+					__( 'Look in your security, redirect or caching plugin for a rule that causes this.' ),
+					__( 'If you find none, ask your host about it.' ),
+				),
+			);
+		}
+		if ( ! $context['too_long'] ) {
+			return null;
+		}
+		return array(
+			'title' => __( 'The site redirects to a very long address' ),
+			/* translators: %s: URL. */
+			'text'  => sprintf( __( 'The site sends requests on to %s. That address is too long for this validator to follow. Often it is the sign-in page of a service that protects the site.' ), self::line( $context['location'], 100 ) ),
+			'steps' => array(
+				/* translators: %s: xmlrpc.php or /wp-json/. */
+				sprintf( __( 'If the site is behind such a service, apps cannot get past it. Ask whoever runs it to leave %s out.' ), $file ),
+				__( 'Otherwise look for a redirect to that address in your plugins, or ask your host.' ),
+			),
+		);
+	}
+
 	/** The response names the firewall that sent it. */
-	private static function explain_firewall( $context ) {
+	private static function explain_firewall( $context, $file ) {
 		// Only a refusal can come from a firewall. Its name in a normal page, a
 		// "not found" page or a server error page proves nothing. Bot checks say
 		// what they are, whatever the status.
@@ -364,14 +421,16 @@ final class XML_RPC_Validator_Diagnosis {
 		if ( 'cloudflare-block' === $firewall && 403 !== $status ) {
 			return null;
 		}
+		$path = '/' . ltrim( $file, '/' );
 		switch ( $firewall ) {
 			case 'cloudflare-challenge':
 				return array(
 					'title' => __( 'Cloudflare is blocking the request' ),
 					'text'  => __( 'Cloudflare asked this validator to pass a browser check. Apps cannot pass that check, so they may be blocked too.' ),
 					'steps' => array(
-						self::cloudflare_events_step( $context ),
-						__( 'Add a Cloudflare rule that skips the check for /xmlrpc.php.' ),
+						self::cloudflare_events_step( $context, $file ),
+						/* translators: %s: /xmlrpc.php or /wp-json/. */
+						sprintf( __( 'Add a Cloudflare rule that skips the check for %s.' ), $path ),
 						__( 'If your host manages Cloudflare for you, ask them to do this.' ),
 					),
 				);
@@ -380,8 +439,9 @@ final class XML_RPC_Validator_Diagnosis {
 					'title' => __( 'Cloudflare is blocking the request' ),
 					'text'  => __( 'A Cloudflare rule refused the request before it reached the site.' ),
 					'steps' => array(
-						self::cloudflare_events_step( $context ),
-						__( 'Change the rule that blocked it so that it allows /xmlrpc.php.' ),
+						self::cloudflare_events_step( $context, $file ),
+						/* translators: %s: /xmlrpc.php or /wp-json/. */
+						sprintf( __( 'Change the rule that blocked it so that it allows %s.' ), $path ),
 						__( 'If your host manages Cloudflare for you, ask them to do this.' ),
 					),
 				);
@@ -389,7 +449,8 @@ final class XML_RPC_Validator_Diagnosis {
 				return array(
 					'title' => __( 'A bot check is blocking the request' ),
 					'text'  => __( 'The server asked this validator to prove that it is not a bot. Apps cannot pass such a check, so they may be blocked too.' ),
-					'steps' => array( __( 'Ask your host to leave /xmlrpc.php out of the bot check.' ) ),
+					/* translators: %s: /xmlrpc.php or /wp-json/. */
+					'steps' => array( sprintf( __( 'Ask your host to leave %s out of the bot check.' ), $path ) ),
 				);
 			case 'wordfence':
 				return self::named_firewall(
@@ -397,13 +458,17 @@ final class XML_RPC_Validator_Diagnosis {
 					__( 'In WordPress, open Wordfence → Tools → Live Traffic, find the blocked request and see which rule stopped it.' )
 				);
 			case 'sucuri':
-				return self::named_firewall( 'Sucuri', __( 'In your Sucuri dashboard, find the blocked request and allow /xmlrpc.php.' ) );
+				/* translators: %s: /xmlrpc.php or /wp-json/. */
+				return self::named_firewall( 'Sucuri', sprintf( __( 'In your Sucuri dashboard, find the blocked request and allow %s.' ), $path ) );
 			case 'imperva':
-				return self::named_firewall( 'Imperva', __( 'In your Imperva dashboard, find the blocked request and allow /xmlrpc.php.' ) );
+				/* translators: %s: /xmlrpc.php or /wp-json/. */
+				return self::named_firewall( 'Imperva', sprintf( __( 'In your Imperva dashboard, find the blocked request and allow %s.' ), $path ) );
 			case 'imunify360':
-				return self::named_firewall( 'Imunify360', __( 'Imunify360 runs on the server. Ask your host to allow requests to xmlrpc.php.' ) );
+				/* translators: %s: xmlrpc.php or /wp-json/. */
+				return self::named_firewall( 'Imunify360', sprintf( __( 'Imunify360 runs on the server. Ask your host to allow requests to %s.' ), $file ) );
 			case 'modsecurity':
-				return self::named_firewall( 'ModSecurity', __( 'ModSecurity runs on the server. Ask your host which rule stopped requests to xmlrpc.php, and to allow them.' ) );
+				/* translators: %s: xmlrpc.php or /wp-json/. */
+				return self::named_firewall( 'ModSecurity', sprintf( __( 'ModSecurity runs on the server. Ask your host which rule stopped requests to %s, and to allow them.' ), $file ) );
 		}
 		return null;
 	}
@@ -418,11 +483,12 @@ final class XML_RPC_Validator_Diagnosis {
 		);
 	}
 
-	private static function cloudflare_events_step( $context ) {
+	private static function cloudflare_events_step( $context, $file ) {
 		return '' !== $context['ray']
 			/* translators: %s: Cloudflare Ray ID. */
 			? sprintf( __( 'In Cloudflare, open Security → Events and look for Ray ID %s.' ), $context['ray'] )
-			: __( 'In Cloudflare, open Security → Events and look for the blocked request to /xmlrpc.php.' );
+			/* translators: %s: /xmlrpc.php or /wp-json/. */
+			: sprintf( __( 'In Cloudflare, open Security → Events and look for the blocked request to %s.' ), '/' . ltrim( $file, '/' ) );
 	}
 
 	/** WordPress itself answered with an XML-RPC error. */
@@ -519,7 +585,7 @@ final class XML_RPC_Validator_Diagnosis {
 	private static function explain_code( $error ) {
 		switch ( (string) $error->get_error_code() ) {
 			case 'http_request_failed':
-				return self::explain_connection( self::curl_error( $error->get_error_message() ), $error->get_error_message() );
+				return self::explain_connection( $error->get_error_message(), 'xmlrpc.php' );
 			case 'time_budget_exceeded':
 				return array(
 					'title' => __( 'The site is too slow to answer' ),
@@ -673,8 +739,9 @@ final class XML_RPC_Validator_Diagnosis {
 		return self::unknown( $error );
 	}
 
-	/** The connection failed. $number: curl's error number, or 0. */
-	private static function explain_connection( $number, $message ) {
+	/** The connection failed. $file: what was requested. */
+	private static function explain_connection( $message, $file ) {
+		$number = self::curl_error( $message );
 		if ( in_array( $number, self::$certificate_errors, true ) ) {
 			return array(
 				'title' => __( 'The site’s security certificate has a problem' ),
@@ -691,7 +758,8 @@ final class XML_RPC_Validator_Diagnosis {
 				'text'  => __( 'The connection was made or tried, but no reply came. A firewall that silently drops requests looks the same.' ),
 				'steps' => array(
 					__( 'Check that the site opens in a browser, then try again.' ),
-					__( 'If it does, ask your host whether they block requests to xmlrpc.php or requests from other servers.' ),
+					/* translators: %s: xmlrpc.php or /wp-json/. */
+					sprintf( __( 'If it does, ask your host whether they block requests to %s or requests from other servers.' ), $file ),
 				),
 			);
 		}
@@ -711,14 +779,17 @@ final class XML_RPC_Validator_Diagnosis {
 				'text'  => __( 'The connection was cut off before the whole reply came. Usually a firewall or a server fault causes this.' ),
 				'steps' => array(
 					__( 'Try again in a few minutes.' ),
-					__( 'If it keeps happening, ask your host whether a firewall blocks requests to xmlrpc.php.' ),
+					/* translators: %s: xmlrpc.php or /wp-json/. */
+					sprintf( __( 'If it keeps happening, ask your host whether a firewall blocks requests to %s.' ), $file ),
 				),
 			);
 		}
 		if ( in_array( $number, array( 23, 61 ), true ) ) {
 			return array(
 				'title' => __( 'The reply is damaged' ),
-				'text'  => __( 'The site answered, but the reply is not compressed in the way its headers say, so it cannot be read.' ),
+				'text'  => false !== strpos( $message, 'more than once' )
+					? __( 'The headers say that the reply is compressed more than once, so it cannot be read.' )
+					: __( 'The site answered, but the reply is not compressed in the way its headers say, so it cannot be read.' ),
 				'steps' => array( __( 'Turn off compression (gzip or Brotli) in your caching plugin, or ask your host to check it.' ) ),
 			);
 		}
@@ -748,6 +819,296 @@ final class XML_RPC_Validator_Diagnosis {
 			'text'  => __( 'The request did not get an answer. The reason is under “Technical details”.' ),
 			'steps' => $steps,
 		);
+	}
+
+	/** The apps cannot sign in: see XML_RPC_Validator_App_Sign_In. */
+	private static function explain_app( $error, $context, $kind ) {
+		if ( 'rest' === $kind ) {
+			return self::explain_rest_error( $error, $context['status'] );
+		}
+		if ( 'http' === $kind ) {
+			$found = self::explain_rest_http( $error, $context );
+			if ( ! empty( $context['unsure'] ) ) {
+				$found['steps'][] = __( 'Also check that the address is right: the page there shows no sign of WordPress.' );
+			}
+			return $found;
+		}
+		switch ( (string) $error->get_error_code() ) {
+			case 'http_request_failed':
+				return self::explain_connection( $error->get_error_message(), '/wp-json/' );
+			case 'time_budget_exceeded':
+				return array(
+					'title' => __( 'App sign-in was not checked to the end' ),
+					'text'  => __( 'The time for one check ran out first. This does not mean that something is wrong with app sign-in.' ),
+					'steps' => array( __( 'Correct any problem shown above, then check again.' ) ),
+				);
+			case 'app_passwords_off':
+				return self::explain_app_passwords_off( $context );
+			case 'rest_api_hidden':
+				return array(
+					'title' => __( 'The REST API was not found' ),
+					/* translators: %s: URL. */
+					'text'  => sprintf( __( 'The apps read the REST API before they sign in. This page does not say where it is, and it is not at the usual address, %s.' ), self::line( $context['url'], 300 ) ),
+					'steps' => array_merge(
+						'/wp-json' !== wp_parse_url( $context['url'], PHP_URL_PATH )
+							? array( __( 'If you entered the address of a post or page, enter the address of the site itself.' ) )
+							: array(),
+						array(
+							__( 'Look in your security plugin for a setting that turns off or hides the REST API.' ),
+							__( 'In WordPress, open Settings → Permalinks and choose Save Changes. That repairs the address if it stopped working.' ),
+							__( 'Otherwise ask your host whether they block /wp-json/.' ),
+						)
+					),
+				);
+			case 'not_wordpress':
+				return array(
+					'title' => __( 'This does not look like a WordPress site' ),
+					/* translators: %s: URL. */
+					'text'  => sprintf( __( 'The page at this address shows no sign of WordPress, and there is no REST API at %s. The apps would stop here.' ), self::line( $context['url'], 300 ) ),
+					'steps' => array(
+						__( 'Check that the address is right and that the site runs WordPress.' ),
+						__( 'If WordPress is installed in a folder, enter the address with the folder, for example https://example.com/blog.' ),
+					),
+				);
+			case 'rest_text_before':
+			case 'rest_text_after':
+				if ( '' === self::line( $context['text'] ) ) {
+					return array(
+						'title' => 'rest_text_before' === $error->get_error_code()
+							? __( 'Extra text comes before the REST API reply' )
+							: __( 'Extra text comes after the REST API reply' ),
+						'text'  => __( 'Something adds invisible characters to the reply, so apps cannot read it. Usually they are a byte-order mark (BOM) in a plugin or theme file.' ),
+						'steps' => array(
+							__( 'Turn plugins off one at a time, then try a default theme, to find where they come from.' ),
+							__( 'If it is a file that you edited, save it again as UTF-8 without BOM. Otherwise tell the author of the plugin or theme.' ),
+						),
+					);
+				}
+				if ( 'rest_text_after' === $error->get_error_code() ) {
+					return array(
+						'title' => __( 'Extra text comes after the REST API reply' ),
+						'text'  => __( 'Something prints text after the reply, so apps cannot read it. The text is under “Technical details”.' ),
+						'steps' => array(
+							__( 'If the text comes from a caching plugin, clear the cache and leave /wp-json/ out of it.' ),
+							__( 'If it is a PHP warning, it names the plugin or theme that causes it.' ),
+							__( 'Otherwise turn plugins off one at a time, then try a default theme.' ),
+						),
+					);
+				}
+				return array(
+					'title' => __( 'Extra text comes before the REST API reply' ),
+					'text'  => __( 'Something prints text before the reply, so apps cannot read it. Usually this is a PHP warning. The text is under “Technical details”.' ),
+					'steps' => array(
+						__( 'If it is a PHP warning, it names the plugin or theme that causes it.' ),
+						__( 'Otherwise turn plugins off one at a time, then try a default theme.' ),
+					),
+				);
+			case 'rest_incomplete':
+				return array(
+					'title' => __( 'The REST API reply is not complete' ),
+					/* translators: %s: names of the missing parts, such as "routes". */
+					'text'  => sprintf( __( 'The apps read the REST API before they sign in, and stop when a part of the reply is missing or changed. Here that is: %s.' ), implode( ', ', $context['missing'] ) ),
+					'steps' => array(
+						__( 'Look for a security plugin or a code snippet that hides parts of the REST API, such as the list of routes.' ),
+						__( 'If you find none, turn plugins off one at a time to see which one causes it.' ),
+					),
+				);
+			case 'http_password_refused':
+				return array(
+					'title' => __( 'WordPress refused the HTTP username or password' ),
+					'text'  => __( 'You entered an HTTP username and password. WordPress took them for an application password, so this check could not read the REST API.' ),
+					'steps' => array(
+						__( 'If the server does not ask for a username and password itself, check again without them. They are not your WordPress login.' ),
+						__( 'If it does ask, the apps cannot sign in: application passwords do not work together with a server password.' ),
+					),
+				);
+			case 'reply_too_large':
+			case 'insecure_redirect':
+			case 'unsafe_url':
+			case 'unsafe_url_from_site':
+			case 'tls_unavailable':
+			case 'transport_unavailable':
+			case 'proxy_in_use':
+				return self::explain_code( $error );
+		}
+		return array(
+			'title' => __( 'The check failed' ),
+			'text'  => self::message( $error ),
+			'steps' => array( __( 'Look in your security plugin for a setting that blocks or limits the REST API.' ) ),
+			'link'  => self::support_link(),
+		);
+	}
+
+	/** WordPress answers, but does not offer application passwords. */
+	private static function explain_app_passwords_off( $context ) {
+		$steps = array();
+		foreach ( $context['plugins'] as $plugin ) {
+			$steps[] = 'Wordfence' === $plugin
+				? __( 'In WordPress, open Wordfence → All Options and search for “application passwords”. Turn off the option that disables them.' )
+				/* translators: %s: name of a plugin. */
+				: sprintf( __( 'Look in the settings of %s for an option that disables application passwords, and turn it off.' ), $plugin );
+		}
+		if ( $context['http'] ) {
+			return array(
+				'title' => __( 'Application passwords need HTTPS' ),
+				'text'  => __( 'WordPress only offers application passwords on sites that use HTTPS. As far as WordPress can tell, this site does not.' ),
+				'steps' => array_merge(
+					array(
+						__( 'Ask your host to turn on HTTPS for the site if it is not active yet.' ),
+						__( 'In WordPress, open Settings → General and make both addresses start with https://.' ),
+					),
+					$steps
+				),
+			);
+		}
+		if ( $context['plugins'] ) {
+			$names = implode( ', ', $context['plugins'] );
+			return array(
+				/* translators: %s: names of plugins. */
+				'title' => sprintf( __( 'Application passwords are turned off, probably by %s' ), $names ),
+				/* translators: %s: names of plugins. */
+				'text'  => sprintf( __( 'The REST API works, but the site does not offer application passwords. It uses %s, which can turn them off.' ), $names ),
+				'steps' => $steps,
+			);
+		}
+		return array(
+			'title' => __( 'Application passwords are turned off' ),
+			'text'  => __( 'The REST API works, but the site does not offer application passwords. Usually a plugin or the host has turned them off.' ),
+			'steps' => array(
+				__( 'Look in your security plugin for a setting about application passwords, and allow them.' ),
+				__( 'If the site runs a WordPress version older than 5.6, update it. Older versions do not have application passwords.' ),
+				__( 'Otherwise ask your host whether they turned them off.' ),
+			),
+		);
+	}
+
+	/** The REST API answered with an error of its own. */
+	private static function explain_rest_error( $error, $status ) {
+		if ( 'private_site' === $error->get_error_code() ) {
+			return array(
+				'title' => __( 'The site is private' ),
+				'text'  => __( 'The apps cannot read the settings of a private site, so they cannot start to sign in.' ),
+				'steps' => array( __( 'If the site may be seen by everyone, change its privacy setting to public. On WordPress.com it is in the settings of the site.' ) ),
+			);
+		}
+		if ( 401 === $status || 403 === $status ) {
+			return array(
+				/* translators: %d: HTTP status code. */
+				'title' => sprintf( __( 'The REST API refuses visitors who are not signed in (%d)' ), $status ),
+				'text'  => __( 'The apps read the REST API before they sign in, so they stop here. Usually a plugin that limits the REST API causes this. The site’s own message is under “Technical details”.' ),
+				'steps' => array(
+					__( 'Look in your security plugin for a setting that limits the REST API, and allow everyone to open /wp-json/. Other parts can stay closed.' ),
+					__( 'If you find none, turn plugins off one at a time to see which one causes it.' ),
+				),
+			);
+		}
+		return array(
+			'title' => __( 'The REST API answered with an error' ),
+			'text'  => __( 'The apps read the REST API before they sign in, so they stop here. The site’s own message is under “Technical details”.' ),
+			'steps' => array(
+				__( 'Look in your security plugin for a setting that turns off the REST API.' ),
+				__( 'Turn plugins off one at a time to see which one causes it.' ),
+			),
+			'link'  => self::support_link(),
+		);
+	}
+
+	/** The site answered in place of the REST API. */
+	private static function explain_rest_http( $error, $context ) {
+		$status   = $context['status'];
+		$is_api   = 'api' === $context['what'];
+		$firewall = self::explain_firewall( $context, '/wp-json/' );
+		if ( $firewall ) {
+			return $firewall;
+		}
+		if ( 429 === $status || $status >= 500 || ( 401 === $status && $context['basic'] && $context['sent'] ) ) {
+			return self::explain_http( $error, $context, '/wp-json/' );
+		}
+		if ( 401 === $status && $context['password'] ) {
+			return array(
+				'title' => __( 'The site asks for a server password' ),
+				'text'  => __( 'The server wants a username and password (HTTP authentication) before WordPress is reached. Application passwords do not work together with that.' ),
+				'steps' => array(
+					__( 'If the site is still being built, this may be on purpose: remove the password when it goes live.' ),
+					__( 'Otherwise ask your host to remove the password protection.' ),
+				),
+			);
+		}
+		if ( $status >= 200 && $status < 300 ) {
+			return array(
+				'title' => __( 'The site sent something else instead of the REST API reply' ),
+				'text'  => __( 'The apps read the REST API before they sign in. At its address something answers in place of WordPress, usually a security plugin, a firewall or a cache.' ),
+				'steps' => array(
+					__( 'Look in your security plugin for a setting that blocks or limits the REST API.' ),
+					__( 'If the site uses a caching plugin, clear the cache and leave /wp-json/ out of it.' ),
+					__( 'Otherwise ask your host whether they block or redirect /wp-json/.' ),
+				),
+			);
+		}
+		if ( $status >= 300 && $status < 400 ) {
+			$redirect = self::explain_one_redirect( $context, '/wp-json/' );
+			if ( $redirect ) {
+				return $redirect;
+			}
+			return array(
+				'title' => __( 'The site redirects too many times' ),
+				/* translators: %s: URL. */
+				'text'  => sprintf( __( 'The request was sent on again and again, last to %s.' ), self::line( '' !== $context['location'] ? $context['location'] : $context['url'], 100 ) ),
+				'steps' => array(
+					__( 'This often happens when both the site and Cloudflare (or another proxy) switch visitors to HTTPS. In Cloudflare, set SSL/TLS to Full.' ),
+					__( 'Otherwise look for two redirect rules that work against each other, or ask your host.' ),
+				),
+			);
+		}
+		if ( 404 === $status || 410 === $status ) {
+			return array(
+				'title' => $is_api
+					/* translators: %d: HTTP status code. */
+					? sprintf( __( 'The REST API was not found (%d)' ), $status )
+					/* translators: %d: HTTP status code. */
+					: sprintf( __( 'The page was not found (%d)' ), $status ),
+				'text'  => $is_api
+					? __( 'The apps read the REST API before they sign in. The site says where it is, but there is nothing at that address.' )
+					: __( 'The site is online, but there is nothing at this address.' ),
+				'steps' => $is_api
+					? array(
+						__( 'In WordPress, open Settings → Permalinks and choose Save Changes. That repairs the address if it stopped working.' ),
+						__( 'Look in your security plugin for a setting that turns off or hides the REST API.' ),
+						__( 'Otherwise ask your host whether they block /wp-json/.' ),
+					)
+					: array(
+						__( 'Check that the address is right and that the site runs WordPress.' ),
+						__( 'If WordPress is installed in a folder, enter the address with the folder, for example https://example.com/blog.' ),
+					),
+			);
+		}
+		$steps = array(
+			__( 'Look in your security plugin for a setting that blocks or limits the REST API.' ),
+			__( 'If you find none, ask your host to allow requests to /wp-json/.' ),
+		);
+		if ( 'cloudflare-proxy' === $context['firewall'] ) {
+			array_unshift( $steps, self::cloudflare_events_step( $context, '/wp-json/' ) );
+		}
+		return array(
+			'title' => $is_api
+				/* translators: %d: HTTP status code. */
+				? sprintf( __( 'The site is blocking the REST API (%d)' ), $status )
+				/* translators: %d: HTTP status code. */
+				: sprintf( __( 'The site is blocking this validator (%d)' ), $status ),
+			'text'  => $is_api
+				? __( 'The apps read the REST API before they sign in. The request was refused, usually by a firewall, a security plugin or a server rule.' )
+				: __( 'The request was refused before WordPress could answer it. Usually a firewall, a security plugin or a server rule causes this.' ),
+			'steps' => $steps,
+		);
+	}
+
+	/**
+	 * True when an error does not show that something is wrong with the site: the
+	 * validator could not finish, or it does not check what it found.
+	 */
+	public static function is_inconclusive( $error ) {
+		$context = self::error_context( $error );
+		return self::is_own( $error ) && ( ! empty( $context['port_only'] ) || in_array( $error->get_error_code(), array( 'time_budget_exceeded', 'reply_too_large', 'http_password_refused', 'tls_unavailable', 'transport_unavailable', 'proxy_in_use' ), true ) );
 	}
 
 	private static function unknown( $error ) {
@@ -782,12 +1143,12 @@ final class XML_RPC_Validator_Diagnosis {
 	}
 
 	/** Errors whose text the validator wrote itself. The numbers are 1000000 to 1000011. */
-	private static $own_errors = array( 'unsafe_url', 'unsafe_url_from_site', 'insecure_redirect', 'time_budget_exceeded', 'transport_unavailable', 'tls_unavailable', 'proxy_in_use', 'missing_credentials', 'invalid_method', 'invalid_content_type', 'blocked_xmlrpc', 'wrong_content_type', 'reply_too_large' );
+	private static $own_errors = array( 'unsafe_url', 'unsafe_url_from_site', 'insecure_redirect', 'time_budget_exceeded', 'transport_unavailable', 'tls_unavailable', 'proxy_in_use', 'missing_credentials', 'invalid_method', 'invalid_content_type', 'blocked_xmlrpc', 'wrong_content_type', 'reply_too_large', 'app_passwords_off', 'rest_api_hidden', 'not_wordpress', 'rest_text_before', 'rest_text_after', 'rest_incomplete', 'http_password_refused' );
 
 	private static function is_own( $error ) {
 		$context = self::error_context( $error );
 		$code    = (string) $error->get_error_code();
-		if ( isset( $context['kind'] ) && 'fault' === $context['kind'] ) {
+		if ( isset( $context['kind'] ) && in_array( $context['kind'], array( 'fault', 'rest' ), true ) ) {
 			return false; // the site chose both the code and the text
 		}
 		return in_array( $code, self::$own_errors, true ) || preg_match( '/^10000(0\d|1[01])$/', $code );
@@ -813,8 +1174,8 @@ final class XML_RPC_Validator_Diagnosis {
 	}
 
 	/** HTML for an error: the explanation, then the technical details. */
-	public static function html( $error ) {
-		$found = self::explain( $error );
+	public static function html( $error, $check = 'xmlrpc' ) {
+		$found = self::explain( $error, $check );
 		$html  = '<div class="xrv-explain"><strong class="xrv-title">' . xml_rpc_validator_esc( $found['title'] ) . '</strong>';
 		if ( '' !== $found['text'] ) {
 			$html .= '<div class="xrv-text">' . xml_rpc_validator_esc( $found['text'] ) . '</div>';
@@ -846,6 +1207,14 @@ final class XML_RPC_Validator_Diagnosis {
 		if ( is_array( $data ) && isset( $data['content_type'] ) ) {
 			$lines[] = 'Content-Type: ' . ( '' !== $data['content_type'] ? self::line( $data['content_type'] ) : __( '(none)' ) );
 		}
+		if ( ! empty( $context['text'] ) ) {
+			$text    = self::line( $context['text'], 600 );
+			$lines[] = sprintf(
+				/* translators: %s: text that the site sent. */
+				'rest_text_after' === $error->get_error_code() ? __( 'Text after the reply: %s' ) : __( 'Text before the reply: %s' ),
+				'' !== $text ? $text : __( '(invisible characters)' )
+			);
+		}
 		if ( ! empty( $context['url'] ) ) {
 			/* translators: %s: URL. */
 			$lines[] = sprintf( __( 'Address: %s' ), self::line( $context['url'], 300 ) );
@@ -861,29 +1230,28 @@ final class XML_RPC_Validator_Diagnosis {
 	 * @param string          $site     The address that was checked.
 	 * @param string|WP_Error $result   Endpoint URL, or the error.
 	 * @param string[]        $warnings Things that are not a problem for the apps.
+	 * @param array|WP_Error  $app      What XML_RPC_Validator_App_Sign_In::check() returned.
 	 */
-	public static function report( $site, $result, $warnings, $user_agent ) {
-		$lines = array( 'XML-RPC Validator report', '', 'Site: ' . self::line( $site, 300 ) );
+	public static function report( $site, $result, $warnings, $user_agent, $app ) {
+		$lines = array( 'XML-RPC Validator report', '', 'Site: ' . self::line( $site, 300 ), '' );
 		if ( is_wp_error( $result ) ) {
-			$found   = self::explain( $result );
-			$lines[] = 'Result: FAILED - ' . self::clean( $found['title'], 300 );
-			$lines[] = self::clean( $found['text'], 600 );
-			if ( $found['steps'] ) {
-				$lines[] = '';
-				$lines[] = 'What to do:';
-				foreach ( $found['steps'] as $step ) {
-					$lines[] = '- ' . self::clean( $step, 600 );
-				}
-			}
-			$lines[] = '';
-			$lines[] = 'Technical details:';
-			$lines   = array_merge( $lines, self::technical( $result ) );
+			$lines = array_merge( $lines, self::report_error( 'XML-RPC', $result, 'xmlrpc' ) );
 		} else {
-			$lines[] = 'Result: PASSED - XML-RPC is reachable. Sign-in was not tested.';
+			$lines[] = 'XML-RPC: PASSED - XML-RPC is reachable. Sign-in was not tested.';
 			$lines[] = 'XML-RPC address: ' . self::line( $result, 300 );
 		}
 		foreach ( $warnings as $warning ) {
 			$lines[] = 'Note: ' . self::clean( $warning, 3000 );
+		}
+		$lines[] = '';
+		if ( self::is_same_failure( $result, $app ) ) {
+			$lines[] = 'App sign-in: NOT CHECKED - for the same reason.';
+		} elseif ( is_wp_error( $app ) ) {
+			$lines = array_merge( $lines, self::report_error( 'App sign-in', $app, 'app' ) );
+		} else {
+			$lines[] = 'App sign-in: PASSED - ' . ( 'wordpress.com' === $app['type'] ? 'The apps sign in with a WordPress.com account.' : 'The site offers application passwords. Sign-in was not tested.' );
+			$lines[] = 'Sign-in address: ' . self::line( $app['authorize'], 300 );
+			$lines[] = 'REST API address: ' . self::line( $app['api'], 300 );
 		}
 		$lines[] = '';
 		$lines[] = 'Requests:';
@@ -895,5 +1263,29 @@ final class XML_RPC_Validator_Diagnosis {
 		$lines[] = 'Checked: ' . gmdate( 'Y-m-d H:i:s' ) . ' UTC';
 		$lines[] = 'Validator: ' . XMLRPC_VALIDATOR_VERSION . ' at ' . get_permalink( get_the_ID() );
 		return implode( "\n", $lines );
+	}
+
+	private static function report_error( $name, $error, $check ) {
+		$found   = self::explain( $error, $check );
+		$lines   = array( $name . ': ' . ( self::is_inconclusive( $error ) ? 'NOT FINISHED' : 'FAILED' ) . ' - ' . self::clean( $found['title'], 300 ) );
+		$lines[] = self::clean( $found['text'], 600 );
+		if ( $found['steps'] ) {
+			$lines[] = '';
+			$lines[] = 'What to do:';
+			foreach ( $found['steps'] as $step ) {
+				$lines[] = '- ' . self::clean( $step, 600 );
+			}
+		}
+		return array_merge( $lines, array( '', 'Technical details:' ), self::technical( $error ) );
+	}
+
+	/** True when the site could not be reached at all, so that both checks say the same. */
+	public static function is_same_failure( $result, $app ) {
+		if ( ! is_wp_error( $result ) || ! is_wp_error( $app ) || self::error_context( $app ) ) {
+			return false;
+		}
+		$first  = self::explain( $result );
+		$second = self::explain( $app, 'app' );
+		return $first['title'] === $second['title'];
 	}
 }
