@@ -50,6 +50,28 @@ $xrv_gate = function ( $limits ) {
 	return is_wp_error( $slot ) ? $slot->get_error_message() : '';
 };
 
+/** The buttons under a result. $report: plain text for "Copy report", or ''. */
+$xrv_actions = function ( $report = '' ) {
+	?>
+	<div class="xrv-actions">
+		<?php if ( '' !== $report ) : ?>
+		<button type="button" id="xrv_copy_report" class="xrv-button"><?php esc_html_e( 'Copy report' ); ?></button>
+		<?php endif; ?>
+		<a class="xrv-button" href="<?php echo esc_url( get_permalink( get_the_ID() ) ); ?>"><?php esc_html_e( 'Check another site' ); ?></a>
+		<span id="xrv_copy_status" role="status" aria-live="polite"></span>
+	</div>
+	<?php if ( '' !== $report ) : ?>
+	<textarea id="xrv_report" class="xrv-report" rows="12" readonly hidden aria-label="<?php esc_attr_e( 'Report' ); ?>"><?php echo xml_rpc_validator_esc( $report ); ?></textarea>
+	<?php endif; ?>
+	<?php
+};
+
+// Send a result page in one piece when the check is done. Otherwise the browser
+// swaps the form and its progress message for a blank page while the check runs.
+if ( 'home' !== $xrv_action ) {
+	ob_start();
+}
+
 include __DIR__ . '/header.php';
 ?> <div id="xmlrpc_validator_main"> <?php
 
@@ -59,11 +81,10 @@ if ( 'home' === $xrv_action ) :
 	$prefill_ua  = xml_rpc_validator_get( 'user_agent' );
 	$has_ua      = '' !== $prefill_ua;
 	?>
-	<form name="loginform" id="loginform" action="<?php echo esc_url( get_permalink( get_the_ID() ) ); ?>" method="post" onSubmit="return xml_rpc_validator.check_url();">
+	<form name="loginform" id="loginform" action="<?php echo esc_url( get_permalink( get_the_ID() ) ); ?>" method="post" onsubmit="return xml_rpc_validator.check_url() &amp;&amp; xml_rpc_validator.show_progress( this );">
 		<?php wp_nonce_field( 'checkstep1', 'name_of_nonce_field_checkstep1', false ); ?>
 		<p class="intro">Enter the address of a WordPress site to check that its XML-RPC endpoint is reachable and working.</p>
 		<div class="tipcontainer"><span class="errortipwrap"><span class="errortiptext">Please Try Again</span></span></div>
-		<span id="url-loading" class="loading" style="display: none;"></span>
 		<p>
 			<label for="site_url" title="Address of site to Validate">Address</label>
 			<input type='text' name='site_url' id='site_url' class='input' value='<?php echo esc_attr( $prefill_url ); ?>' size='30' tabindex='10' placeholder='https://example.com' autocomplete='url' autocapitalize='none' spellcheck='false'/>
@@ -109,6 +130,8 @@ if ( 'home' === $xrv_action ) :
 			<input type="submit" name="wp-submit" id="wp-submit" value="<?php esc_attr_e( 'Check' ); ?>" />
 		</p>
 
+		<div class="xrv-progress" role="status" aria-live="polite"></div>
+
 		<input type="hidden" name="action" value="check_step1"/>
 	</form>
 	<?php if ( $xrv_auto_check && '' !== $prefill_url ) : ?>
@@ -117,6 +140,7 @@ if ( 'home' === $xrv_action ) :
 	document.addEventListener( 'DOMContentLoaded', function () {
 		var form = document.getElementById( 'loginform' );
 		if ( form && window.xml_rpc_validator && xml_rpc_validator.check_url() ) {
+			xml_rpc_validator.show_progress( form );
 			form.submit();
 		}
 	} );
@@ -133,7 +157,9 @@ elseif ( 'check_step1' === $xrv_action ) :
 		$error = 'Sorry, your session expired. Please go back and try again.';
 	} else {
 		$unescaped_site_url = trim( xml_rpc_validator_post( 'site_url' ) );
-		if ( in_array( $unescaped_site_url, array( '', 'http://', 'https://', 'Enter a blog URL' ), true ) ) {
+		if ( xml_rpc_validator_credentials_too_long() ) {
+			$error = __( 'Usernames and passwords longer than 256 bytes cannot be checked.' );
+		} elseif ( in_array( $unescaped_site_url, array( '', 'http://', 'https://', 'Enter a blog URL' ), true ) ) {
 			$error = __( 'Please enter a blog URL' );
 		} else {
 			if ( ! preg_match( '#^[a-z][a-z0-9+.\-]*://#i', $unescaped_site_url ) ) {
@@ -172,6 +198,7 @@ elseif ( 'check_step1' === $xrv_action ) :
 	if ( '' !== $error ) :
 		?><p class="cross xrv-banner"><?php echo esc_html( $error ); ?></p>
 		<?php
+		$xrv_actions();
 	else :
 		XML_RPC_Validator_HTTP::start_run();
 		$user_agent_selected = xml_rpc_validator_post( 'user_agent' );
@@ -207,25 +234,59 @@ elseif ( 'check_step1' === $xrv_action ) :
 			$http_hint = 'The site could not be reached over HTTPS. If it only supports plain HTTP, enter its address starting with http:// (your HTTP Basic password will then be sent unencrypted).';
 		} elseif ( $https_failed ) {
 			xml_rpc_validator_logIO( 'O', 'Could not connect over HTTPS; trying plain HTTP because no scheme was entered.' );
-			$unescaped_site_url = 'http://' . substr( $unescaped_site_url, strlen( 'https://' ) );
-			$client             = $make_client( $unescaped_site_url );
-			$xmlrpcEndpointURL  = $client->find_and_validate_xmlrpc_endpoint();
+			$http_url    = 'http://' . substr( $unescaped_site_url, strlen( 'https://' ) );
+			$http_client = $make_client( $http_url );
+			$http_result = $http_client->find_and_validate_xmlrpc_endpoint();
+			// If plain HTTP fails as well, show what the site said over HTTP, unless it
+			// said nothing, only sent the visitor back to HTTPS, or said "not here" while
+			// the HTTPS error has a clear cause.
+			$keep_https = false;
+			if ( ! is_wp_error( $http_result ) ) {
+				$https_warning = XML_RPC_Validator_Diagnosis::https_warning( $xmlrpcEndpointURL, $http_result );
+				if ( '' !== $https_warning ) {
+					$http_client->warnings[] = $https_warning;
+				}
+			} else {
+				$no_answer    = in_array( $http_result->get_error_code(), array( 'http_request_failed', 'time_budget_exceeded', 'unsafe_url' ), true );
+				$clear_reason = 'insecure_redirect' === $xmlrpcEndpointURL->get_error_code() || XML_RPC_Validator_Diagnosis::is_certificate_error( $xmlrpcEndpointURL );
+				$keep_https   = $no_answer || XML_RPC_Validator_Diagnosis::is_https_redirect( $http_result ) || ( $clear_reason && XML_RPC_Validator_Diagnosis::is_weak( $http_result ) );
+			}
+			if ( ! $keep_https ) {
+				$unescaped_site_url = $http_url;
+				$client             = $http_client;
+				$xmlrpcEndpointURL  = $http_result;
+			}
 		}
 
+		$xrv_report = XML_RPC_Validator_Diagnosis::report( $unescaped_site_url, $xmlrpcEndpointURL, $client->warnings, $user_agent_selected );
 		if ( is_wp_error( $xmlrpcEndpointURL ) ) {
-			?><p class="cross xrv-banner">Failed to check your site at <?php echo esc_html( $unescaped_site_url ); ?> because of the following error: </p>
+			?>
+			<div class="xrv-result xrv-failed" data-xrv-code="<?php echo esc_attr( $xmlrpcEndpointURL->get_error_code() ); ?>">
+				<div class="xrv-site"><?php echo esc_html( $unescaped_site_url ); ?></div>
+				<?php
+				echo $xml_rpc_validator_utils->printErrors( $xmlrpcEndpointURL ); // Escaped inside printErrors().
+				if ( '' !== $http_hint ) {
+					?><div class="xrv-text"><?php echo esc_html( $http_hint ); ?></div><?php
+				}
+				?>
+			</div>
 			<?php
-			echo $xml_rpc_validator_utils->printErrors( $xmlrpcEndpointURL ); // Escaped inside printErrors().
-			if ( '' !== $http_hint ) {
-				?><p><?php echo esc_html( $http_hint ); ?></p><?php
-			}
+			$xrv_actions( $xrv_report );
 		} else {
 			$endpoint_host   = (string) wp_parse_url( $xmlrpcEndpointURL, PHP_URL_HOST );
 			$endpoint_scheme = strtolower( (string) wp_parse_url( $xmlrpcEndpointURL, PHP_URL_SCHEME ) );
-			?><p class="tick xrv-banner" style="margin-bottom:10px;"><b>Congratulations! Your site passed the first check.</b>
-			<br /><br />You can add the blog within the mobile app using the following URL: <em><?php echo esc_html( $xmlrpcEndpointURL ); ?></em>
-			</p>
-			<form name="credentialInfoform" id="credentialInfoform" action="<?php echo esc_url( get_permalink( get_the_ID() ) ); ?>" method="post" autocomplete="off">
+			?>
+			<div class="xrv-result xrv-passed">
+				<div class="xrv-site"><?php echo esc_html( $unescaped_site_url ); ?></div>
+				<strong class="xrv-title">XML-RPC is reachable and answers correctly</strong>
+				<div class="xrv-text">If an app asks for the XML-RPC address, use <em><?php echo esc_html( $xmlrpcEndpointURL ); ?></em></div>
+				<div class="xrv-text">This check does not sign in. If an app still cannot connect, sign-in over XML-RPC may be turned off or blocked on the site. Look for that setting in your security plugin, or ask your host.</div>
+			</div>
+			<?php foreach ( $client->warnings as $xrv_warning ) : ?>
+			<div class="xrv-result xrv-warning"><?php echo esc_html( $xrv_warning ); ?></div>
+			<?php endforeach; ?>
+			<?php $xrv_actions( $xrv_report ); ?>
+			<form name="credentialInfoform" id="credentialInfoform" action="<?php echo esc_url( get_permalink( get_the_ID() ) ); ?>" method="post" autocomplete="off" onsubmit="return xml_rpc_validator.check_credentials() &amp;&amp; xml_rpc_validator.show_progress( this );">
 				<p>Please insert your credentials below to start a deep test of the blog.
 				Your username and password are sent to <strong><?php echo esc_html( $endpoint_host ); ?></strong> and, during the deep test, to the blog you pick from the list it returns. They are not stored.</p>
 				<?php if ( 'https' !== $endpoint_scheme ) : ?>
@@ -241,8 +302,9 @@ elseif ( 'check_step1' === $xrv_action ) :
 					<input type="password" name="xrv_user_pass" id="xrv_user_pass" class="input" value="" size="20" tabindex="30" autocomplete="new-password" />
 				</p>
 				<p class="submit_button">
-					<input type="submit" name="wp-submit" id="wp-submit" class="button-primary" value="<?php esc_attr_e( 'Check' ); ?>" onClick="return xml_rpc_validator.check_credentials();" tabindex="1000" />
+					<input type="submit" name="wp-submit" id="wp-submit" class="button-primary" value="<?php esc_attr_e( 'Check' ); ?>" tabindex="1000" />
 				</p>
+				<div class="xrv-progress" role="status" aria-live="polite"></div>
 
 				<input type="hidden" name="site_url" value="<?php echo esc_attr( $unescaped_site_url ); ?>"/>
 				<input type="hidden" name="xmlrpc_url" value="<?php echo esc_attr( $xmlrpcEndpointURL ); ?>"/>
@@ -273,6 +335,8 @@ elseif ( 'check_step2' === $xrv_action ) :
 		$error = 'Sorry, this check has expired. Please start it again.';
 	} elseif ( '' === $login || '' === $password ) {
 		$error = 'Please enter a username and password.';
+	} elseif ( xml_rpc_validator_credentials_too_long() ) {
+		$error = __( 'Usernames and passwords longer than 256 bytes cannot be checked.' );
 	}
 	if ( '' === $error ) {
 		$error = $xrv_gate(
@@ -287,6 +351,7 @@ elseif ( 'check_step2' === $xrv_action ) :
 	if ( '' !== $error ) :
 		?><p class="cross xrv-banner"><?php echo esc_html( $error ); ?></p>
 		<?php
+		$xrv_actions();
 	else :
 		XML_RPC_Validator_HTTP::start_run();
 		$client = new Blog_Validator( esc_url_raw( $site_url ) );
@@ -306,7 +371,13 @@ elseif ( 'check_step2' === $xrv_action ) :
 		$basicCallsRes = $client->getUsersBlogs();
 
 		if ( is_wp_error( $basicCallsRes ) ) {
-			echo $xml_rpc_validator_utils->printErrors( $basicCallsRes ); // Escaped inside printErrors().
+			?>
+			<div class="xrv-result xrv-failed" data-xrv-code="<?php echo esc_attr( $basicCallsRes->get_error_code() ); ?>">
+				<div class="xrv-site"><?php echo esc_html( $xmlrpc_url ); ?></div>
+				<?php echo $xml_rpc_validator_utils->printErrors( $basicCallsRes ); // Escaped inside printErrors(). ?>
+			</div>
+			<?php
+			$xrv_actions();
 		} elseif ( empty( $client->userBlogs ) ) {
 			?><p class="cross xrv-banner">The site did not return any blogs for this account.</p>
 			<?php

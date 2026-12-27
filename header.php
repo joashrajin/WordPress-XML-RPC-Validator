@@ -19,8 +19,9 @@ wp_localize_script(
 	'xml-rpc-validator-script',
 	'XML_RPC_Setting',
 	array(
-		'ajax_url' => esc_url_raw( $xrv_page_url ),
-		'nonce'    => wp_create_nonce( 'xml-rpc-ajax-nonce' ),
+		'ajax_url'    => esc_url_raw( $xrv_page_url ),
+		'nonce'       => wp_create_nonce( 'xml-rpc-ajax-nonce' ),
+		'max_seconds' => (int) ceil( XML_RPC_Validator_HTTP::budget() ),
 	)
 );
 

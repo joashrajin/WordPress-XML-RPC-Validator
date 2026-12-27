@@ -25,11 +25,15 @@ Sometimes signing in as an unusual user (something other than administrator) can
 This plugin does the following:
 
 = First Step
-- Download the content at the URL specified on the web form
-- Find-download-parse the RSD Document
-- Test the XML-RPC endpoint calling system.listMethods
-- Verify that all methods are all available
+- Call system.listMethods on xmlrpc.php at the URL specified on the web form
+- If that fails, look for another endpoint: download the page, then find-download-parse the RSD Document
+- Verify that the methods the current WordPress apps use are available. Missing older methods only give a warning
 - No sign-in attempt is made in this step (any XML-RPC login, even with empty credentials, can count as a failed login on the target, e.g. on sites that use Application Passwords); authentication is tested in step two with your own credentials
+
+= The result
+- When a check fails, the page says what is wrong and what to do about it. It tells apart, among others: a firewall (Cloudflare, Wordfence, Sucuri, Imperva, Imunify360, ModSecurity), a server password, request limits, redirects, server errors, certificate and connection problems, and text printed before the reply. These texts are in diagnosis.php
+- "Copy report" copies the result, the technical details and the requests that were made, without passwords, for a support ticket
+- A passed check means that XML-RPC is reachable and answers correctly, not that signing in works
 
 = Steps Two
 - Get the user blogs
@@ -113,6 +117,11 @@ To keep password fields off your page, add this under Additional CSS:
 
 "More Options" then only offers the user agent. This hides the fields; it does
 not turn the features off on the server.
+
+## Tests ##
+
+`tests/run.sh` tests the plugin end to end on a throwaway WordPress; it also runs on every pull request.
+See [tests/README.md](tests/README.md) for settings and how to add a check.
 
 ## External libs ##
 

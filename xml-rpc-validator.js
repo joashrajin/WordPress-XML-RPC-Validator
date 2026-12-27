@@ -15,6 +15,10 @@ jq(document).ready(function($) {
 			jq('input#user_agent').val(jq(this).val());
 		}
 	});
+	jq('#xrv_copy_report').on( 'click', xml_rpc_validator.copy_report );
+	// Coming back with the browser's Back button can restore the page as it was
+	// left, with the progress message still on it.
+	jq(window).on( 'pageshow', xml_rpc_validator.hide_progress );
 });
 
 var xml_rpc_validator = {
@@ -85,7 +89,6 @@ var xml_rpc_validator = {
 			}
 			if(/^([a-z]([a-z]|\d|\+|-|\.)*):(\/\/(((([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=]|:)*@)?((\[(|(v[\da-f]{1,}\.(([a-z]|\d|-|\.|_|~)|[!\$&'\(\)\*\+,;=]|:)+))\])|((\d|[1-9]\d|1\d\d|2[0-4]\d|25[0-5])\.(\d|[1-9]\d|1\d\d|2[0-4]\d|25[0-5])\.(\d|[1-9]\d|1\d\d|2[0-4]\d|25[0-5])\.(\d|[1-9]\d|1\d\d|2[0-4]\d|25[0-5]))|(([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=])*)(:\d*)?)(\/(([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=]|:|@)*)*|(\/((([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=]|:|@)+(\/(([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=]|:|@)*)*)?)|((([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=]|:|@)+(\/(([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=]|:|@)*)*)|((([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=]|:|@)){0})(\?((([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=]|:|@)|[\uE000-\uF8FF]|\/|\?)*)?(\#((([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(%[\da-f]{2})|[!\$&'\(\)\*\+,;=]|:|@)|\/|\?)*)?$/i.test(myVariable)) {
 			  {
-				//  jq( '#url-loading' ).show(  );
 				  jq('span.errortipwrap').fadeOut(150);
 				  return true;
 			  }
@@ -93,6 +96,50 @@ var xml_rpc_validator = {
 				jq( '.errortiptext' ).text( 'Invalid URL' );
 				jq( 'span.errortipwrap' ).fadeIn( 'fast' );
 				return false;
+			}
+		},
+		// Say that the check is running, and ignore a double click. Only for a moment:
+		// after pressing Stop, or to correct a typing error, a new check must start.
+		show_progress : function ( form ) {
+			var $form = jq( form );
+			var $button = $form.find( 'input[type="submit"]' );
+			if ( $button.attr( 'aria-disabled' ) ) {
+				return false;
+			}
+			$button.attr( 'aria-disabled', 'true' );
+			setTimeout( function () {
+				$button.removeAttr( 'aria-disabled' );
+			}, 2000 );
+			$form.find( '.xrv-progress' ).empty().append(
+				jq( '<span class="loading" aria-hidden="true"></span>' ),
+				jq( '<span></span>' ).text( 'Checking the site. This can take up to ' + XML_RPC_Setting.max_seconds + ' seconds.' )
+			);
+			return true;
+		},
+		hide_progress : function ( ) {
+			jq( '.xrv-progress' ).empty().closest( 'form' ).find( 'input[type="submit"]' ).removeAttr( 'aria-disabled' );
+		},
+		copy_report : function ( ) {
+			var field = document.getElementById( 'xrv_report' );
+			var status = jq( '#xrv_copy_status' ).text( '' );
+			var done = function () {
+				status.text( 'Copied' );
+			};
+			// Without clipboard access, show the text so that it can be copied by hand.
+			var by_hand = function () {
+				field.hidden = false;
+				field.focus();
+				field.select();
+				var copied = false;
+				try {
+					copied = document.execCommand( 'copy' );
+				} catch ( e ) {}
+				status.text( copied ? 'Copied' : 'Select the text below and copy it' );
+			};
+			if ( navigator.clipboard && navigator.clipboard.writeText ) {
+				navigator.clipboard.writeText( field.value ).then( done, by_hand );
+			} else {
+				by_hand();
 			}
 		},
 		check_credentials : function (  ) {
