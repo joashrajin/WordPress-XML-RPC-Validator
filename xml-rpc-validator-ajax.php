@@ -53,6 +53,9 @@ $user_pass  = xml_rpc_validator_post( 'user_pass' );
 if ( '' === $user_login || '' === $user_pass ) {
 	$xrv_fail( 'Please enter a username and password.' );
 }
+if ( xml_rpc_validator_credentials_too_long() ) {
+	$xrv_fail( __( 'Usernames and passwords longer than 256 bytes cannot be checked.' ) );
+}
 
 $xrv_limits = array(
 	'login'  => XML_RPC_Validator_Limits::client_key(),

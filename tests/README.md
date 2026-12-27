@@ -37,7 +37,7 @@ example to get a newer "latest" WordPress.
 - `suites/happy_path.php` (12 checks): what a visitor does. Opens the page, enters
   the target's address, signs in, and runs all nine deep tests exactly as the
   page's JavaScript would.
-- `suites/results_tests.php` (89 checks): what the visitor is told. The target plays
+- `suites/results_tests.php` (94 checks): what the visitor is told. The target plays
   sites that block or break XML-RPC (firewalls, redirects, maintenance mode, text
   before the reply and so on), and each must get the right explanation. Also the
   report, connections that fail, and passwords that a site sends back.

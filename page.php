@@ -157,7 +157,9 @@ elseif ( 'check_step1' === $xrv_action ) :
 		$error = 'Sorry, your session expired. Please go back and try again.';
 	} else {
 		$unescaped_site_url = trim( xml_rpc_validator_post( 'site_url' ) );
-		if ( in_array( $unescaped_site_url, array( '', 'http://', 'https://', 'Enter a blog URL' ), true ) ) {
+		if ( xml_rpc_validator_credentials_too_long() ) {
+			$error = __( 'Usernames and passwords longer than 256 bytes cannot be checked.' );
+		} elseif ( in_array( $unescaped_site_url, array( '', 'http://', 'https://', 'Enter a blog URL' ), true ) ) {
 			$error = __( 'Please enter a blog URL' );
 		} else {
 			if ( ! preg_match( '#^[a-z][a-z0-9+.\-]*://#i', $unescaped_site_url ) ) {
@@ -333,6 +335,8 @@ elseif ( 'check_step2' === $xrv_action ) :
 		$error = 'Sorry, this check has expired. Please start it again.';
 	} elseif ( '' === $login || '' === $password ) {
 		$error = 'Please enter a username and password.';
+	} elseif ( xml_rpc_validator_credentials_too_long() ) {
+		$error = __( 'Usernames and passwords longer than 256 bytes cannot be checked.' );
 	}
 	if ( '' === $error ) {
 		$error = $xrv_gate(

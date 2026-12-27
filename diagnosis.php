@@ -540,7 +540,7 @@ final class XML_RPC_Validator_Diagnosis {
 				);
 			case 'unsafe_url_from_site':
 				$context = self::error_context( $error );
-				if ( ! $context['not_public'] ) { // for example a port that the validator does not check
+				if ( $context['port_only'] ) { // the validator's limit, not a mistake on the site
 					return array(
 						'title' => __( 'The site names an address that cannot be checked' ),
 						/* translators: 1: URL, 2: the reason, a full sentence. */

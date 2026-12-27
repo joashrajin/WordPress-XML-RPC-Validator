@@ -53,6 +53,19 @@ function xml_rpc_validator_post( $key ) {
 	return ( isset( $_POST[ $key ] ) && is_string( $_POST[ $key ] ) ) ? wp_unslash( $_POST[ $key ] ) : '';
 }
 
+/**
+ * True when a username or password in this request is longer than the validator
+ * takes. The longer they are, the longer a hostile reply can keep redact() busy.
+ */
+function xml_rpc_validator_credentials_too_long() {
+	foreach ( array( 'user_login', 'user_pass', 'xrv_user_login', 'xrv_user_pass', 'HTTP_auth_user_login', 'HTTP_auth_user_pass' ) as $field ) {
+		if ( strlen( xml_rpc_validator_post( $field ) ) > 256 ) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /** A GET parameter as an unslashed string ('' when missing or not a string). */
 function xml_rpc_validator_get( $key ) {
 	return ( isset( $_GET[ $key ] ) && is_string( $_GET[ $key ] ) ) ? wp_unslash( $_GET[ $key ] ) : '';
@@ -188,6 +201,14 @@ function xml_rpc_validator_ip_is_public( $ip ) {
 	return true;
 }
 
+/** True when a host is clearly not on the internet, told without looking it up. */
+function xml_rpc_validator_is_local_host( $host ) {
+	if ( filter_var( $host, FILTER_VALIDATE_IP ) ) {
+		return ! xml_rpc_validator_ip_is_public( $host );
+	}
+	return false === strpos( $host, '.' ) || 1 === preg_match( '/\.(localhost|local|localdomain|test|internal|lan|home)$/', $host );
+}
+
 /**
  * Parse $url, resolve its host and check every address it resolves to.
  *
@@ -241,12 +262,12 @@ function xml_rpc_validator_resolve_url( $url ) {
 		$allowed_ports = apply_filters( 'http_allowed_safe_ports', array( 80, 443, 8080 ), $host_plain, $url );
 		if ( is_array( $allowed_ports ) && ! in_array( $port, array_map( 'intval', $allowed_ports ), true ) ) {
 			/* translators: %s: comma-separated port numbers. */
-			return new WP_Error( 'unsafe_url', sprintf( __( 'Only these ports can be checked: %s.' ), implode( ', ', array_map( 'intval', $allowed_ports ) ) ) );
+			return new WP_Error( 'unsafe_url', sprintf( __( 'Only these ports can be checked: %s.' ), implode( ', ', array_map( 'intval', $allowed_ports ) ) ), array( 'port_only' => ! xml_rpc_validator_is_local_host( $host_plain ) ) );
 		}
 	}
 	// One message for every refusal, so error text cannot be used to map which
 	// internal names resolve on this server.
-	$refused = new WP_Error( 'unsafe_url', __( 'This address cannot be checked: it could not be resolved, or it points to a private or reserved network address.' ), array( 'not_public' => true ) );
+	$refused = new WP_Error( 'unsafe_url', __( 'This address cannot be checked: it could not be resolved, or it points to a private or reserved network address.' ) );
 
 	$ips = array();
 	if ( $is_ip ) {
@@ -978,6 +999,7 @@ class xml_rpc_validator_utils {
 
 	const MAX_BUFFER = 524288; // total log size sent to the browser
 	const MAX_ENTRY  = 32768;  // largest single log entry
+	const MAX_REDACT = 65536;  // most text that redact() searches; the page never shows more of one text
 
 	var $validator_logging = 1;
 	var $logging_buffer = '';
@@ -1053,6 +1075,7 @@ class xml_rpc_validator_utils {
 		return strtolower( $match[0] );
 	}
 
+	/** $msg without the passwords. Text beyond MAX_REDACT bytes is left out. */
 	function redact( $msg ) {
 		if ( empty( $this->sensitive_strings ) ) {
 			return $msg;
@@ -1063,7 +1086,7 @@ class xml_rpc_validator_utils {
 		$secrets = $this->sensitive_strings;
 		foreach ( $this->sensitive_strings as $secret ) {
 			$words = preg_split( '/\s+/', trim( $secret ) );
-			if ( count( $words ) > 1 && strlen( $secret ) <= 256 && strlen( implode( '', $words ) ) >= 8 ) {
+			if ( count( $words ) > 1 && strlen( implode( '', $words ) ) >= 8 ) {
 				foreach ( array( '', ' ', "\t", "\xC2\xA0", '&nbsp;' ) as $space ) {
 					$secrets[] = implode( $space, $words );
 				}
@@ -1079,6 +1102,9 @@ class xml_rpc_validator_utils {
 				base64_encode( $secret ),
 				rawurlencode( $secret ),
 				urlencode( $secret ),
+				// The same as JavaScript, and as browsers, Java and Python write them.
+				strtr( rawurlencode( $secret ), array( '%21' => '!', '%27' => "'", '%28' => '(', '%29' => ')', '%2A' => '*' ) ),
+				strtr( urlencode( $secret ), array( '%2A' => '*', '%7E' => '~' ) ),
 			);
 			foreach ( $forms as $form ) {
 				if ( '' !== $form ) {
@@ -1095,7 +1121,13 @@ class xml_rpc_validator_utils {
 				return strlen( $b ) - strlen( $a );
 			}
 		);
-		return str_replace( $needles, '[REDACTED]', $msg );
+		// Searching takes time for every byte, and a site chooses how much it sends.
+		// The cut can leave the start of a password at the end, which the search
+		// does not find: drop as much as the longest form of a password.
+		$longest = strlen( $needles[0] );
+		$cut     = strlen( $msg ) > self::MAX_REDACT + $longest;
+		$msg     = str_replace( $needles, '[REDACTED]', $cut ? substr( $msg, 0, self::MAX_REDACT + $longest ) : $msg );
+		return $cut ? substr( $msg, 0, -$longest ) . "\n[...truncated]" : $msg;
 	}
 
 	private function append_row( $html_cell ) {
@@ -1283,9 +1315,9 @@ class Blog_Validator {
 		}
 		$data  = $error->get_error_data();
 		$about = array(
-			'kind'       => 'refused',
-			'url'        => (string) $url,
-			'not_public' => is_array( $data ) && ! empty( $data['not_public'] ),
+			'kind'      => 'refused',
+			'url'       => (string) $url,
+			'port_only' => is_array( $data ) && ! empty( $data['port_only'] ),
 		);
 		return new WP_Error( 'unsafe_url_from_site', $error->get_error_message(), array( 'xrv_context' => $about ) );
 	}
@@ -1463,9 +1495,11 @@ class Blog_Validator {
 		if ( $status >= 300 && $status < 400 ) {
 			// Where xmlrpc.php redirects to is the answer, unless the site refuses more
 			// than that or the connection fails there. The RSD document is part of
-			// xmlrpc.php, so it redirects as well. A dead address on another site is
-			// different: there the redirect itself is the problem.
-			$no_reply = in_array( $later->get_error_code(), array( 'http_request_failed', 'time_budget_exceeded' ), true ) && XML_RPC_Validator_Diagnosis::redirects_within_site( $first );
+			// xmlrpc.php, so it redirects as well.
+			$no_reply = in_array( $later->get_error_code(), array( 'http_request_failed', 'time_budget_exceeded' ), true );
+			if ( $no_reply && ! XML_RPC_Validator_Diagnosis::redirects_within_site( $first ) ) {
+				return $first; // the other site is dead: the redirect itself is the problem
+			}
 			return ! $later_weak && ( $from_home || $later_status || $no_reply ) ? $later : $first;
 		}
 		if ( 404 === $status || 410 === $status ) {

@@ -107,7 +107,7 @@ if ( 0 === strpos( $e2e_scenario, 'folder-' ) || 0 === strpos( $e2e_scenario, 'r
 	add_action(
 		'init',
 		static function () use ( $e2e_scenario ) {
-			$sites = array( 'rsd-to-private' => 'http://10.1.2.3', 'rsd-to-port' => 'https://example.com:8443' );
+			$sites = array( 'rsd-to-private' => 'http://10.1.2.3', 'rsd-to-port' => 'https://example.com:8443', 'rsd-to-local' => 'http://localhost:8888' );
 			$site  = isset( $sites[ $e2e_scenario ] ) ? $sites[ $e2e_scenario ] : '';
 			remove_action( 'wp_head', 'rsd_link' );
 			add_action(
@@ -207,9 +207,10 @@ switch ( $e2e_scenario ) {
 		break;
 	case 'redirect-dead': // to a server on another host name, or on the same one, that closes the connection
 	case 'redirect-hangup':
-		if ( $e2e_endpoint ) {
+	case 'redirect-dead-all': // not only xmlrpc.php: every address
+		if ( $e2e_endpoint || 'redirect-dead-all' === $e2e_scenario ) {
 			$e2e_ports = explode( ',', XRV_E2E_PORTS );
-			$e2e_answer( 301, array( 'Location: http://' . ( 'redirect-dead' === $e2e_scenario ? 'localhost' : '127.0.0.1' ) . ':' . $e2e_ports[3] . '/hangup/xmlrpc.php' ) );
+			$e2e_answer( 301, array( 'Location: http://' . ( 'redirect-hangup' === $e2e_scenario ? '127.0.0.1' : 'localhost' ) . ':' . $e2e_ports[3] . '/hangup/xmlrpc.php' ) );
 		}
 		break;
 	case 'redirect-private':
