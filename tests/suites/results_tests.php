@@ -101,7 +101,10 @@ $failures = array(
 	'redirect-private'     => array( 'The site redirects the XML-RPC address', 'http://10.0.0.1/' ),
 	'redirect-loop'        => array( 'The site redirects to itself', 'SSL/TLS to Full' ),
 	'home-loop'            => array( 'The site redirects too many times', $TGT . '/en/' ),
-	'rsd-private'          => array( 'The site names an address that cannot be checked', 'http://10.1.2.3/wp/xmlrpc.php' ),
+	'redirect-dead'        => array( 'The site redirects the XML-RPC address', '/hangup/xmlrpc.php' ),
+	'redirect-hangup'      => array( 'The site closed the connection', 'cURL error 52' ),
+	'rsd-to-private'       => array( 'http://10.1.2.3/wp/xmlrpc.php?rsd. That address does not exist', 'Settings → General' ),
+	'rsd-to-port'          => array( 'https://example.com:8443/wp/xmlrpc.php?rsd. Only these ports can be checked', 'does not mean that something is wrong' ),
 	'rsd-redirects'        => array( 'The site is blocking xmlrpc.php (403)', 'allow POST requests to xmlrpc.php' ),
 	'web-page'             => array( 'The site sent a web page instead of an XML-RPC reply', 'runs WordPress' ),
 	'empty'                => array( 'xmlrpc.php sent an empty reply', 'PHP error log' ),
@@ -209,6 +212,10 @@ list( $html ) = run_scenario( 'method-missing', array( 'HTTP_auth_user_pass' => 
 $report       = report( $html );
 check( false !== strpos( $report, 'XML-RPC methods that the WordPress apps use are missing' ) && false === strpos( $report, '[REDACTED]' ), "the validator's own sentences have no gaps that give a password away", substr( $report, 0, 400 ) );
 
+// A fault code can be the same as one of the validator's own codes. This page names an endpoint on the target.
+list( $html ) = run_scenario( 'echo-own-code', array( 'site_url' => $EVIL . '/relative-rsd/', 'HTTP_auth_user_pass' => $secret ) + $basic );
+check( false !== strpos( report( $html ), 'Error unsafe_url: got [REDACTED]' ) && ! leaks( $html, $secret ), "a site cannot pass its text off as the validator's own", substr( report( $html ), 0, 300 ) );
+
 // ---- 6. The page itself --------------------------------------------------------
 // While a check runs, the browser must keep showing the form and its progress
 // message: it does so until the first byte of the result arrives.
@@ -242,6 +249,17 @@ $moved      = function ( $location ) {
 	return new WP_Error( 301, 'Moved', array( 'xrv_context' => array( 'kind' => 'http', 'status' => 301, 'url' => 'http://example.com/xmlrpc.php', 'location' => $location ) ) );
 };
 $o['https'] = array_map( array( 'XML_RPC_Validator_Diagnosis', 'is_https_redirect' ), array_map( $moved, array( 'https://Example.com/xmlrpc.php', 'https://www.example.com/xmlrpc.php', 'http://example.com/', '/xmlrpc.php', '' ) ) );
+$https      = array( 'XML_RPC_Validator_Diagnosis', 'https_warning' );
+$expired    = new WP_Error( 'http_request_failed', 'cURL error 60: expired' );
+$o['warn']  = array( '' !== $https( $expired, 'http://example.com/xmlrpc.php' ), $https( $expired, 'https://www.example.com/xmlrpc.php' ), $https( new WP_Error( 'tls_unavailable', 'x' ), 'http://example.com/xmlrpc.php' ) );
+// Passwords and texts that would keep a search pattern busy for minutes.
+$start = microtime( true );
+foreach ( array( '+ + + + + + + x' => str_repeat( str_repeat( '+', 26 ) . 'y', 70000 ) . 'x', '20 abcdefgh' => str_repeat( '%20', 600000 ) . 'abcdefgh', 'abcd efgh ijkl' => 'abcd' . str_repeat( ' ', 1800000 ) . "abcd\u{A0}efgh\u{A0}ijkl" ) as $password => $text ) {
+	$xml_rpc_validator_utils->sensitive_strings = array( $password );
+	$clean = $xml_rpc_validator_utils->redact( $text );
+}
+$xml_rpc_validator_utils->sensitive_strings = array();
+$o['busy']  = array( round( microtime( true ) - $start, 1 ), '    [REDACTED]' === substr( $clean, -14 ) );
 $o['line']  = XML_RPC_Validator_Diagnosis::line( "a\r\n1. forged\x00\x1b[31m\u{2028}b" );
 $o['cut']   = XML_RPC_Validator_Diagnosis::line( str_repeat( "\u{E9}", 100 ), 101 );
 $o['latin'] = XML_RPC_Validator_Diagnosis::line( "Acc\xE8s refus\xE9" );
@@ -258,9 +276,11 @@ $t    = static function ( $key ) use ( $o ) { return isset( $o[ $key ] ) ? $o[ $
 check( 7 === count( array_unique( array_map( $t, array( 6, 16, 28, 35, 52, 60, 61 ) ) ) ) && '' !== $t( 6 ) && $t( 6 ) === $t( 7 ) && false !== strpos( $t( 60 ), 'certificate' ) && false !== strpos( $t( 28 ), 'in time' ), 'connection errors are told apart', $json );
 check( 'The site refused the sign-in' === $t( 'wp.getUsersBlogs' ) && 'The site refuses XML-RPC requests' === $t( 'system.listMethods' ) && 'The site refused this test' === $t( 'wp.getPostStatusList' ), 'a refusal only blames the password when signing in', $json );
 check( 'The site could not save the test image' === $t( 'save' ) && 'The site has a server error' === $t( 'crash' ), 'deep test: a file that cannot be saved is not called a crash, in any language', $json );
+check( array( true, '', '' ) === $t( 'warn' ), 'the HTTPS warning is left out when the endpoint uses HTTPS or this server has no TLS', $json );
+check( is_array( $t( 'busy' ) ) && $t( 'busy' )[0] < 3 && true === $t( 'busy' )[1], 'no password makes the search for it slow', $json );
 check( array( true, false, false, false, false ) === $t( 'https' ), "only a redirect to the site's own HTTPS address counts as one", $json );
 check( 'a 1. forged [31m b' === $t( 'line' ) && array() === $t( 'link' ), 'remote text cannot add lines to the report or change a link', $json );
 check( str_repeat( "\u{E9}", 50 ) . '...' === $t( 'cut' ) && 0 === strpos( $t( 'latin' ), 'Acc' ), 'text that is cut or not UTF-8 is kept', $json );
 check( 406 === $t( 'wpver' ), 'deep test: a blocked version check shows why it was blocked', $json );
 
-finish( 83 );
+finish( 89 );

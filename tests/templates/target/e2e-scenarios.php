@@ -100,18 +100,20 @@ if ( isset( $e2e_changed[ $e2e_scenario ] ) && $e2e_endpoint ) {
 }
 
 // WordPress in the folder /wp/: nothing at /xmlrpc.php, the home page names /wp/xmlrpc.php.
-if ( 0 === strpos( $e2e_scenario, 'folder-' ) || 'rsd-private' === $e2e_scenario ) {
+if ( 0 === strpos( $e2e_scenario, 'folder-' ) || 0 === strpos( $e2e_scenario, 'rsd-to-' ) ) {
 	if ( 0 === strpos( $_SERVER['REQUEST_URI'], '/xmlrpc.php' ) ) {
 		$e2e_answer( 404, array(), 'Not Found' );
 	}
 	add_action(
 		'init',
 		static function () use ( $e2e_scenario ) {
+			$sites = array( 'rsd-to-private' => 'http://10.1.2.3', 'rsd-to-port' => 'https://example.com:8443' );
+			$site  = isset( $sites[ $e2e_scenario ] ) ? $sites[ $e2e_scenario ] : '';
 			remove_action( 'wp_head', 'rsd_link' );
 			add_action(
 				'wp_head',
-				static function () use ( $e2e_scenario ) {
-					echo '<link rel="EditURI" type="application/rsd+xml" title="RSD" href="' . ( 'rsd-private' === $e2e_scenario ? 'http://10.1.2.3' : '' ) . '/wp/xmlrpc.php?rsd" />';
+				static function () use ( $site ) {
+					echo '<link rel="EditURI" type="application/rsd+xml" title="RSD" href="' . $site . '/wp/xmlrpc.php?rsd" />';
 				}
 			);
 		}
@@ -203,6 +205,13 @@ switch ( $e2e_scenario ) {
 			$e2e_answer( 301, array( 'Location: /' ) );
 		}
 		break;
+	case 'redirect-dead': // to a server on another host name, or on the same one, that closes the connection
+	case 'redirect-hangup':
+		if ( $e2e_endpoint ) {
+			$e2e_ports = explode( ',', XRV_E2E_PORTS );
+			$e2e_answer( 301, array( 'Location: http://' . ( 'redirect-dead' === $e2e_scenario ? 'localhost' : '127.0.0.1' ) . ':' . $e2e_ports[3] . '/hangup/xmlrpc.php' ) );
+		}
+		break;
 	case 'redirect-private':
 		if ( $e2e_endpoint ) {
 			$e2e_answer( 301, array( 'Location: http://10.0.0.1/' ) );
@@ -222,6 +231,7 @@ switch ( $e2e_scenario ) {
 	case 'echo-tabs':
 	case 'echo-type':
 	case 'echo-reference':
+	case 'echo-own-code':
 		if ( $e2e_endpoint ) {
 			$e2e_basic = isset( $_SERVER['HTTP_AUTHORIZATION'] ) ? (string) base64_decode( substr( $_SERVER['HTTP_AUTHORIZATION'], 6 ) ) : '';
 			$e2e_pass  = (string) substr( (string) strstr( $e2e_basic, ':' ), 1 );
@@ -232,9 +242,13 @@ switch ( $e2e_scenario ) {
 			} elseif ( 'echo-type' === $e2e_scenario ) {
 				$e2e_answer( 200, array( 'Content-Type: text/' . $e2e_pass ), 'x' );
 			}
+			if ( 'echo-own-code' === $e2e_scenario ) {
+				header( 'Content-Type: text/xml' );
+				exit( '<?xml version="1.0"?><methodResponse><fault><value><struct><member><name>faultCode</name><value><string>unsafe_url</string></value></member><member><name>faultString</name><value><string>got ' . htmlspecialchars( $e2e_pass, ENT_NOQUOTES | ENT_XML1 ) . '</string></value></member></struct></value></fault></methodResponse>' );
+			}
 			http_response_code( 405 );
 			header( 'Content-Type: text/xml' );
-			exit( '<?xml version="1.0"?><methodResponse><fault><value><struct><member><name>faultCode</name><value><int>405</int></value></member><member><name>faultString</name><value><string>sent &#' . ord( $e2e_pass ) . ';' . htmlspecialchars( substr( $e2e_pass, 1 ), ENT_NOQUOTES | ENT_XML1 ) . '</string></value></member></struct></value></fault></methodResponse>' );
+			exit( '<?xml version="1.0"?><methodResponse><fault><value><struct><member><name>faultCode</name><value><int>405</int></value></member><member><name>faultString</name><value><string>sent &#' . ord( substr( $e2e_pass, 0, 1 ) ) . ';' . htmlspecialchars( substr( $e2e_pass, 1 ), ENT_NOQUOTES | ENT_XML1 ) . '</string></value></member></struct></value></fault></methodResponse>' );
 		}
 		break;
 	case 'echo-basic': // sends the visitor's HTTP password back, also where the validator cuts long text

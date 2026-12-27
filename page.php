@@ -240,12 +240,10 @@ elseif ( 'check_step1' === $xrv_action ) :
 			// the HTTPS error has a clear cause.
 			$keep_https = false;
 			if ( ! is_wp_error( $http_result ) ) {
-				$https_problem           = XML_RPC_Validator_Diagnosis::explain( $xmlrpcEndpointURL );
-				$http_client->warnings[] = sprintf(
-					/* translators: %s: what went wrong over HTTPS. */
-					__( 'HTTPS did not work, so this check used plain HTTP. Apps that use the https:// address will fail. Reason: %s.' ),
-					$https_problem['title']
-				);
+				$https_warning = XML_RPC_Validator_Diagnosis::https_warning( $xmlrpcEndpointURL, $http_result );
+				if ( '' !== $https_warning ) {
+					$http_client->warnings[] = $https_warning;
+				}
 			} else {
 				$no_answer    = in_array( $http_result->get_error_code(), array( 'http_request_failed', 'time_budget_exceeded', 'unsafe_url' ), true );
 				$clear_reason = 'insecure_redirect' === $xmlrpcEndpointURL->get_error_code() || XML_RPC_Validator_Diagnosis::is_certificate_error( $xmlrpcEndpointURL );

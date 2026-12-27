@@ -246,7 +246,7 @@ function xml_rpc_validator_resolve_url( $url ) {
 	}
 	// One message for every refusal, so error text cannot be used to map which
 	// internal names resolve on this server.
-	$refused = new WP_Error( 'unsafe_url', __( 'This address cannot be checked: it could not be resolved, or it points to a private or reserved network address.' ) );
+	$refused = new WP_Error( 'unsafe_url', __( 'This address cannot be checked: it could not be resolved, or it points to a private or reserved network address.' ), array( 'not_public' => true ) );
 
 	$ips = array();
 	if ( $is_ip ) {
@@ -1057,8 +1057,20 @@ class xml_rpc_validator_utils {
 		if ( empty( $this->sensitive_strings ) ) {
 			return $msg;
 		}
-		$needles = array();
+		// WordPress shows application passwords in groups and accepts them with any or
+		// no space between the groups, so a site may send one back like that. Plain
+		// text forms only: a pattern would let a hostile site keep PHP busy for minutes.
+		$secrets = $this->sensitive_strings;
 		foreach ( $this->sensitive_strings as $secret ) {
+			$words = preg_split( '/\s+/', trim( $secret ) );
+			if ( count( $words ) > 1 && strlen( $secret ) <= 256 && strlen( implode( '', $words ) ) >= 8 ) {
+				foreach ( array( '', ' ', "\t", "\xC2\xA0", '&nbsp;' ) as $space ) {
+					$secrets[] = implode( $space, $words );
+				}
+			}
+		}
+		$needles = array();
+		foreach ( $secrets as $secret ) {
 			$forms = array(
 				$secret,
 				htmlspecialchars( $secret, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8' ),
@@ -1083,22 +1095,7 @@ class xml_rpc_validator_utils {
 				return strlen( $b ) - strlen( $a );
 			}
 		);
-		$msg = str_replace( $needles, '[REDACTED]', $msg );
-
-		// WordPress shows application passwords in groups and accepts them with any
-		// or no space between the groups, so a site may send one back like that.
-		foreach ( $this->sensitive_strings as $secret ) {
-			$words = preg_split( '/\s+/', trim( $secret ) );
-			if ( count( $words ) > 1 && strlen( implode( '', $words ) ) >= 8 ) {
-				$quoted = array();
-				foreach ( $words as $word ) {
-					$quoted[] = preg_quote( $word, '/' );
-				}
-				$clean = preg_replace( '/' . implode( '(?:\s|\xC2\xA0|\xE2\x80[\x80-\x8B\xAF]|%20|\+|&nbsp;)*', $quoted ) . '/', '[REDACTED]', $msg );
-				$msg   = is_string( $clean ) ? $clean : $msg;
-			}
-		}
-		return $msg;
+		return str_replace( $needles, '[REDACTED]', $msg );
 	}
 
 	private function append_row( $html_cell ) {
@@ -1280,12 +1277,15 @@ class Blog_Validator {
 			$parts = wp_parse_url( (string) $address );
 			return isset( $parts['host'] ) ? strtolower( $parts['host'] ) . ( isset( $parts['port'] ) ? ':' . $parts['port'] : '' ) : '';
 		};
-		if ( 'unsafe_url' !== $error->get_error_code() || $authority( $url ) === $authority( $this->site_URL ) ) {
+		// An error with a context came from the site, which can choose any fault code.
+		if ( 'unsafe_url' !== $error->get_error_code() || XML_RPC_Validator_Diagnosis::error_context( $error ) || $authority( $url ) === $authority( $this->site_URL ) ) {
 			return $error;
 		}
+		$data  = $error->get_error_data();
 		$about = array(
-			'kind' => 'refused',
-			'url'  => (string) $url,
+			'kind'       => 'refused',
+			'url'        => (string) $url,
+			'not_public' => is_array( $data ) && ! empty( $data['not_public'] ),
 		);
 		return new WP_Error( 'unsafe_url_from_site', $error->get_error_message(), array( 'xrv_context' => $about ) );
 	}
@@ -1463,8 +1463,9 @@ class Blog_Validator {
 		if ( $status >= 300 && $status < 400 ) {
 			// Where xmlrpc.php redirects to is the answer, unless the site refuses more
 			// than that or the connection fails there. The RSD document is part of
-			// xmlrpc.php, so it redirects as well.
-			$no_reply = in_array( $later->get_error_code(), array( 'http_request_failed', 'time_budget_exceeded' ), true );
+			// xmlrpc.php, so it redirects as well. A dead address on another site is
+			// different: there the redirect itself is the problem.
+			$no_reply = in_array( $later->get_error_code(), array( 'http_request_failed', 'time_budget_exceeded' ), true ) && XML_RPC_Validator_Diagnosis::redirects_within_site( $first );
 			return ! $later_weak && ( $from_home || $later_status || $no_reply ) ? $later : $first;
 		}
 		if ( 404 === $status || 410 === $status ) {

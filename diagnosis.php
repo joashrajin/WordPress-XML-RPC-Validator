@@ -106,16 +106,48 @@ final class XML_RPC_Validator_Diagnosis {
 		return ! self::error_context( $error ) && 1000000 === $error->get_error_code(); // NO_RSD_FOUND
 	}
 
-	/** True when the site only sent the visitor on to its own HTTPS address. */
-	public static function is_https_redirect( $error ) {
+	/** Host and scheme before and after a redirect, or null when the error is not one. */
+	private static function redirect( $error ) {
 		$context = self::error_context( $error );
 		$status  = self::http_status( $error );
-		if ( $status < 300 || $status >= 400 ) {
-			return false;
+		if ( $status < 300 || $status >= 400 || '' === $context['location'] ) {
+			return null;
 		}
 		$to   = wp_parse_url( xml_rpc_validator_make_absolute_url( $context['location'], $context['url'] ) );
 		$from = wp_parse_url( $context['url'] );
-		return isset( $to['scheme'], $to['host'], $from['host'] ) && 'https' === strtolower( $to['scheme'] ) && 0 === strcasecmp( $to['host'], $from['host'] );
+		if ( ! isset( $to['scheme'], $to['host'], $from['host'] ) ) {
+			return null;
+		}
+		return array(
+			'from'  => strtolower( $from['host'] ),
+			'to'    => strtolower( $to['host'] ),
+			'https' => 'https' === strtolower( $to['scheme'] ),
+		);
+	}
+
+	/** True when the site only sent the visitor on to its own HTTPS address. */
+	public static function is_https_redirect( $error ) {
+		$hop = self::redirect( $error );
+		return $hop && $hop['https'] && $hop['from'] === $hop['to'];
+	}
+
+	/** True when a redirect stays on the same host, or only adds or removes "www.". */
+	public static function redirects_within_site( $error ) {
+		$hop = self::redirect( $error );
+		return $hop && preg_replace( '/^www\./', '', $hop['from'] ) === preg_replace( '/^www\./', '', $hop['to'] );
+	}
+
+	/**
+	 * What to say when the check passed over plain HTTP after HTTPS had failed, or
+	 * '' when the endpoint it found uses HTTPS after all.
+	 */
+	public static function https_warning( $https_error, $endpoint ) {
+		if ( 'http' !== strtolower( (string) wp_parse_url( $endpoint, PHP_URL_SCHEME ) ) || 'tls_unavailable' === $https_error->get_error_code() ) {
+			return '';
+		}
+		$problem = self::explain( $https_error );
+		/* translators: %s: what went wrong over HTTPS. */
+		return sprintf( __( 'HTTPS did not work, so this check used plain HTTP. Apps that use the https:// address will fail. Reason: %s.' ), $problem['title'] );
 	}
 
 	/** True when the connection failed because of the site's certificate. */
@@ -508,6 +540,13 @@ final class XML_RPC_Validator_Diagnosis {
 				);
 			case 'unsafe_url_from_site':
 				$context = self::error_context( $error );
+				if ( ! $context['not_public'] ) { // for example a port that the validator does not check
+					return array(
+						'title' => __( 'The site names an address that cannot be checked' ),
+						/* translators: 1: URL, 2: the reason, a full sentence. */
+						'text'  => sprintf( __( 'The site sends apps to %1$s. %2$s This does not mean that something is wrong with the site.' ), self::line( $context['url'], 300 ), self::message( $error ) ),
+					);
+				}
 				return array(
 					'title' => __( 'The site names an address that cannot be checked' ),
 					/* translators: %s: URL. */
