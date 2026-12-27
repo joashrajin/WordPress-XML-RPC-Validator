@@ -82,6 +82,8 @@ $failures = array(
 	'cloudflare-522'       => array( 'Cloudflare cannot reach the site (522)', 'error number' ),
 	'cloudflare-530'       => array( 'Cloudflare cannot reach the site (530)', 'error number' ),
 	'cloudflare-limit'     => array( 'The site is limiting requests', 'Wait a few minutes' ),
+	'530-other-provider'   => array( 'The site has a server error (530)', 'PHP error log' ),
+	'digest'               => array( 'The site asks for a server password', 'password protection' ),
 	'bot-check'            => array( 'A bot check is blocking the request', 'out of the bot check' ),
 	'accepted'             => array( 'The site sent a web page instead of an XML-RPC reply', 'runs WordPress' ),
 	'wordfence'            => array( 'Wordfence is blocking the request', 'Live Traffic' ),
@@ -97,11 +99,18 @@ $failures = array(
 	'redirect'             => array( 'The site redirects the XML-RPC address', 'hiding xmlrpc.php' ),
 	'redirect-home'        => array( 'The site redirects the XML-RPC address', 'hiding xmlrpc.php' ),
 	'redirect-private'     => array( 'The site redirects the XML-RPC address', 'http://10.0.0.1/' ),
+	'redirect-loop'        => array( 'The site redirects to itself', 'SSL/TLS to Full' ),
+	'home-loop'            => array( 'The site redirects too many times', $TGT . '/en/' ),
+	'rsd-private'          => array( 'The site names an address that cannot be checked', 'http://10.1.2.3/wp/xmlrpc.php' ),
 	'rsd-redirects'        => array( 'The site is blocking xmlrpc.php (403)', 'allow POST requests to xmlrpc.php' ),
 	'web-page'             => array( 'The site sent a web page instead of an XML-RPC reply', 'runs WordPress' ),
 	'empty'                => array( 'xmlrpc.php sent an empty reply', 'PHP error log' ),
 	'text-before'          => array( 'Extra text comes before the XML-RPC reply', 'names the plugin or theme' ),
 	'text-before-html'     => array( 'Extra text comes before the XML-RPC reply', 'names the plugin or theme' ),
+	'folder-text'          => array( 'Extra text comes before the XML-RPC reply', 'names the plugin or theme' ),
+	'folder-empty'         => array( 'xmlrpc.php sent an empty reply', 'PHP error log' ),
+	'wrong-type'           => array( 'The reply has the wrong Content-Type', 'Content-Type: text/html' ),
+	'too-many-methods'     => array( 'The reply is too large to check', 'does not mean that something is wrong' ),
 	'method-missing'       => array( 'XML-RPC methods that the apps need are missing', 'wp.getUsersBlogs' ),
 	'publish-missing'      => array( 'XML-RPC methods that the apps need are missing', 'metaWeblog.newPost' ),
 	'refused'              => array( 'The site refuses XML-RPC requests', 'security plugin' ),
@@ -116,7 +125,7 @@ foreach ( $failures as $scenario => $expected ) {
 	check( $ok, "$scenario: $expected[0]", $ok ? '' : substr( $text, 0, 300 ) );
 	$pages[ $scenario ] = $html;
 }
-check( false !== strpos( $pages['text-before-html'], 'something in plugin.php' ), 'the log shows the text that came before the reply' );
+check( false !== strpos( $pages['text-before-html'], 'something in plugin.php' ) && false !== strpos( $pages['folder-text'], 'something in plugin.php' ), 'the log shows the text that came before the reply' );
 $report = report( $pages['cloudflare-challenge'] );
 check( false !== strpos( $report, "Site: $TGT\n" ) && false !== strpos( $report, 'Result: FAILED - Cloudflare is blocking the request' ) && false !== strpos( $report, 'cf-ray: 8f0123456789abcd-AMS' ) && preg_match( '#^1\. POST ' . preg_quote( $TGT, '#' ) . '/xmlrpc\.php -> 403 #m', $report ), 'the report has the site, the result and the requests', $report ? '' : 'no report' );
 check( false !== strpos( $pages['blocked'], 'id="xrv_copy_report"' ) && false !== strpos( $pages['blocked'], 'Check another site' ), 'a failed check offers "Copy report" and "Check another site"' );
@@ -129,6 +138,7 @@ check( false !== strpos( part( $html, 'xrv-failed' ), 'No XML-RPC address was fo
 $connections = array(
 	'closed without a reply'     => array( $RAW . '/hangup/', 'The site closed the connection', 'cURL error 52' ),
 	'closed in the middle of it' => array( $RAW . '/cut/', 'The site closed the connection', 'cURL error 18' ),
+	'to something that is not a web server' => array( $RAW . '/banner/', 'answer could not be read', 'HTTP/0.9' ),
 	'no TLS on the other side'   => array( str_replace( 'http://', 'https://', $EVIL ), 'A secure connection could not be made', 'cURL error 35' ),
 );
 foreach ( $connections as $name => $expected ) {
@@ -147,9 +157,22 @@ check( false !== strpos( part( $html, 'xrv-passed' ), 'sign-in over XML-RPC may 
 list( $html ) = run_scenario( 'old-method-missing' );
 check( '' !== part( $html, 'xrv-passed' ) && false !== strpos( part( $html, 'xrv-warning' ), 'mt.getTrackbackPings' ) && false !== strpos( report( $html ), 'Note: Some older' ), 'a missing old method is a warning, not a failure', part( $html, 'xrv-warning' ) );
 
+list( $html ) = run_scenario( '', array( 'site_url' => preg_replace( '#^http://#', '', $TGT ) ) );
+check( '' !== part( $html, 'xrv-passed' ) && false !== strpos( part( $html, 'xrv-warning' ), 'HTTPS did not work' ) && false !== strpos( report( $html ), 'Note: HTTPS did not work' ), 'a check that passes only over plain HTTP says what is wrong with HTTPS', part( $html, 'xrv-warning' ) );
+list( $html ) = run_scenario( 'blank-line' );
+check( '' !== part( $html, 'xrv-passed' ) && false !== strpos( part( $html, 'xrv-warning' ), 'blank line before the XML-RPC reply' ), 'a blank line before the reply is a warning', part( $html, 'xrv-warning' ) . part( $html, 'xrv-failed' ) );
+foreach ( array( 'many-methods' => 'a reply with more than 30,000 elements is read', 'folder-get-refused' => 'an RSD document that is blocked does not matter when xmlrpc.php itself works' ) as $scenario => $what ) {
+	list( $html ) = run_scenario( $scenario );
+	check( '' !== part( $html, 'xrv-passed' ), $what, substr( part( $html, 'xrv-failed' ), 0, 200 ) );
+}
+foreach ( array( '/wp-admin/', '/wp-login.php?redirect_to=x', '/wp-admin/options-general.php' ) as $path ) {
+	list( $html ) = run_scenario( '', array( 'site_url' => $TGT . $path ) );
+	check( '' !== part( $html, 'xrv-passed' ), "the address of the dashboard or login page works: $path", substr( part( $html, 'xrv-failed' ), 0, 200 ) );
+}
+
 // ---- 4. Signing in -------------------------------------------------------------
 $text = part( sign_in( '', 'nobody', 'made-up' ), 'xrv-failed' );
-check( false !== strpos( $text, 'did not accept the username or password' ) && false !== strpos( $text, 'application password' ), 'a wrong password is explained as one', substr( $text, 0, 200 ) );
+check( false !== strpos( $text, 'The site refused the sign-in' ) && false !== strpos( $text, 'Usually the username or password is wrong' ) && false !== strpos( $text, 'application password' ), 'a wrong password is explained as one', substr( $text, 0, 200 ) );
 // WordPress sends this message with HTTP status 405, which must not read as "a firewall blocks it".
 $text = part( sign_in( 'sign-in-off', $env['TARGET_ADMIN_USER'], $env['TARGET_ADMIN_PASS'] ), 'xrv-failed' );
 check( false !== strpos( $text, 'XML-RPC sign-in is turned off on the site' ) && false !== strpos( $text, 'services are disabled' ), "sign-in turned off is explained by WordPress's own message", substr( $text, 0, 200 ) );
@@ -169,6 +192,22 @@ $basic['HTTP_auth_user_pass'] = 'password';
 list( $html ) = run_scenario( 'password', $basic );
 $report = report( $html );
 check( false !== strpos( $report, 'did not accept the HTTP username or password' ) && false === strpos( $report, '[REDACTED]' ), 'a refused HTTP password is explained, and gaps in the text do not give it away', substr( $report, 0, 300 ) );
+
+$echoes = array( // scenario => HTTP password, what must be on the page
+	'echo-ray'       => array( bin2hex( random_bytes( 8 ) ), 'Cloudflare is blocking the request' ),
+	'echo-tabs'      => array( bin2hex( random_bytes( 2 ) ) . ' ' . bin2hex( random_bytes( 2 ) ) . ' ' . bin2hex( random_bytes( 2 ) ), 'location: /?a=[REDACTED]&b=[REDACTED]' ),
+	'echo-type'      => array( bin2hex( random_bytes( 12 ) ), 'Content-Type: text/[REDACTED]' ),
+	'echo-reference' => array( "Tr\u{FC}b" . bin2hex( random_bytes( 6 ) ), 'sent [REDACTED]' ),
+);
+foreach ( $echoes as $scenario => $echo ) {
+	list( $html ) = run_scenario( $scenario, array( 'HTTP_auth_user_pass' => $echo[0] ) + $basic );
+	$text         = html_entity_decode( $html, ENT_QUOTES, 'UTF-8' );
+	$found        = array_filter( array( $echo[0], str_replace( ' ', '', $echo[0] ), substr( $echo[0], -8 ) ), static function ( $form ) use ( $text ) { return false !== strpos( $text, $form ); } );
+	check( false !== strpos( report( $html ), $echo[1] ) && ! $found, "$scenario: an HTTP password in an unexpected place is removed", $found ? 'the password is on the page' : substr( report( $html ), 0, 300 ) );
+}
+list( $html ) = run_scenario( 'method-missing', array( 'HTTP_auth_user_pass' => 'WordPress' ) + $basic );
+$report       = report( $html );
+check( false !== strpos( $report, 'XML-RPC methods that the WordPress apps use are missing' ) && false === strpos( $report, '[REDACTED]' ), "the validator's own sentences have no gaps that give a password away", substr( $report, 0, 400 ) );
 
 // ---- 6. The page itself --------------------------------------------------------
 // While a check runs, the browser must keep showing the form and its progress
@@ -190,12 +229,19 @@ $title = function ( $error ) {
 	return $found['title'];
 };
 $o     = array();
-foreach ( array( 6, 7, 28, 35, 52, 60, 61 ) as $n ) {
+foreach ( array( 6, 7, 16, 28, 35, 52, 60, 61 ) as $n ) {
 	$o[ $n ] = $title( new WP_Error( 'http_request_failed', "cURL error $n: some text" ) );
 }
 foreach ( array( 'system.listMethods', 'wp.getUsersBlogs', 'wp.getPostStatusList' ) as $method ) {
 	$o[ $method ] = $title( new WP_Error( 403, 'x', array( 'xrv_context' => array( 'kind' => 'fault', 'method' => $method ) ) ) );
 }
+$fault       = array( 'xrv_context' => array( 'kind' => 'fault', 'method' => 'metaWeblog.newMediaObject' ) );
+$o['save']  = $title( new WP_Error( 500, 'Datei xml-rpc-validator-test-123456.jpg konnte nicht geschrieben werden', $fault ) );
+$o['crash'] = $title( new WP_Error( 500, 'There has been a critical error on this website.', $fault ) );
+$moved      = function ( $location ) {
+	return new WP_Error( 301, 'Moved', array( 'xrv_context' => array( 'kind' => 'http', 'status' => 301, 'url' => 'http://example.com/xmlrpc.php', 'location' => $location ) ) );
+};
+$o['https'] = array_map( array( 'XML_RPC_Validator_Diagnosis', 'is_https_redirect' ), array_map( $moved, array( 'https://Example.com/xmlrpc.php', 'https://www.example.com/xmlrpc.php', 'http://example.com/', '/xmlrpc.php', '' ) ) );
 $o['line']  = XML_RPC_Validator_Diagnosis::line( "a\r\n1. forged\x00\x1b[31m\u{2028}b" );
 $o['cut']   = XML_RPC_Validator_Diagnosis::line( str_repeat( "\u{E9}", 100 ), 101 );
 $o['latin'] = XML_RPC_Validator_Diagnosis::line( "Acc\xE8s refus\xE9" );
@@ -209,10 +255,12 @@ PHP
 $o    = json_decode( $json, true );
 $o    = is_array( $o ) ? $o : array();
 $t    = static function ( $key ) use ( $o ) { return isset( $o[ $key ] ) ? $o[ $key ] : ''; };
-check( 6 === count( array_unique( array_map( $t, array( 6, 28, 35, 52, 60, 61 ) ) ) ) && '' !== $t( 6 ) && $t( 6 ) === $t( 7 ) && false !== strpos( $t( 60 ), 'certificate' ) && false !== strpos( $t( 28 ), 'in time' ), 'connection errors are told apart', $json );
-check( false !== strpos( $t( 'wp.getUsersBlogs' ), 'username or password' ) && 'The site refuses XML-RPC requests' === $t( 'system.listMethods' ) && 'The site refused this test' === $t( 'wp.getPostStatusList' ), 'a refusal only blames the password when signing in', $json );
+check( 7 === count( array_unique( array_map( $t, array( 6, 16, 28, 35, 52, 60, 61 ) ) ) ) && '' !== $t( 6 ) && $t( 6 ) === $t( 7 ) && false !== strpos( $t( 60 ), 'certificate' ) && false !== strpos( $t( 28 ), 'in time' ), 'connection errors are told apart', $json );
+check( 'The site refused the sign-in' === $t( 'wp.getUsersBlogs' ) && 'The site refuses XML-RPC requests' === $t( 'system.listMethods' ) && 'The site refused this test' === $t( 'wp.getPostStatusList' ), 'a refusal only blames the password when signing in', $json );
+check( 'The site could not save the test image' === $t( 'save' ) && 'The site has a server error' === $t( 'crash' ), 'deep test: a file that cannot be saved is not called a crash, in any language', $json );
+check( array( true, false, false, false, false ) === $t( 'https' ), "only a redirect to the site's own HTTPS address counts as one", $json );
 check( 'a 1. forged [31m b' === $t( 'line' ) && array() === $t( 'link' ), 'remote text cannot add lines to the report or change a link', $json );
 check( str_repeat( "\u{E9}", 50 ) . '...' === $t( 'cut' ) && 0 === strpos( $t( 'latin' ), 'Acc' ), 'text that is cut or not UTF-8 is kept', $json );
 check( 406 === $t( 'wpver' ), 'deep test: a blocked version check shows why it was blocked', $json );
 
-finish( 59 );
+finish( 83 );

@@ -27,6 +27,7 @@ final class XML_RPC_Validator_Diagnosis {
 	 */
 	public static function context( $response, $what, $url, $sent_basic = false ) {
 		$body = strtolower( substr( (string) wp_remote_retrieve_body( $response ), 0, self::BODY_SEARCH_BYTES ) );
+		$asks = xml_rpc_validator_header_values( $response, 'www-authenticate' );
 		return array(
 			'kind'     => 'http',
 			'what'     => $what,
@@ -34,9 +35,10 @@ final class XML_RPC_Validator_Diagnosis {
 			'sent'     => (bool) $sent_basic,
 			'status'   => (int) wp_remote_retrieve_response_code( $response ),
 			'location' => self::line( xml_rpc_validator_header_value( $response, 'location' ), 300 ),
-			'basic'    => 0 === stripos( ltrim( xml_rpc_validator_header_value( $response, 'www-authenticate' ) ), 'basic' ),
+			'password' => 1 === preg_match( '/(^|,)\s*(basic|digest|ntlm|negotiate)\b/i', $asks ),
+			'basic'    => 1 === preg_match( '/(^|,)\s*basic\b/i', $asks ),
 			'firewall' => self::firewall( $response, $body ),
-			'ray'      => preg_match( '/^[0-9a-f]{8,32}(-[A-Z]{3})?$/i', xml_rpc_validator_header_value( $response, 'cf-ray' ), $m ) ? $m[0] : '',
+			'ray'      => preg_match( '/^[0-9a-f]{8,32}(-[A-Z]{3})?$/i', self::line( xml_rpc_validator_header_value( $response, 'cf-ray' ) ), $m ) ? $m[0] : '',
 		);
 	}
 
@@ -104,6 +106,18 @@ final class XML_RPC_Validator_Diagnosis {
 		return ! self::error_context( $error ) && 1000000 === $error->get_error_code(); // NO_RSD_FOUND
 	}
 
+	/** True when the site only sent the visitor on to its own HTTPS address. */
+	public static function is_https_redirect( $error ) {
+		$context = self::error_context( $error );
+		$status  = self::http_status( $error );
+		if ( $status < 300 || $status >= 400 ) {
+			return false;
+		}
+		$to   = wp_parse_url( xml_rpc_validator_make_absolute_url( $context['location'], $context['url'] ) );
+		$from = wp_parse_url( $context['url'] );
+		return isset( $to['scheme'], $to['host'], $from['host'] ) && 'https' === strtolower( $to['scheme'] ) && 0 === strcasecmp( $to['host'], $from['host'] );
+	}
+
 	/** True when the connection failed because of the site's certificate. */
 	public static function is_certificate_error( $error ) {
 		return 'http_request_failed' === $error->get_error_code() && in_array( self::curl_error( $error->get_error_message() ), self::$certificate_errors, true );
@@ -158,8 +172,8 @@ final class XML_RPC_Validator_Diagnosis {
 			return $firewall;
 		}
 
-		if ( 401 === $status && $context['basic'] ) {
-			if ( ! empty( $context['sent'] ) ) {
+		if ( 401 === $status && $context['password'] ) {
+			if ( $context['basic'] && $context['sent'] ) {
 				return array(
 					'title' => __( 'The site did not accept the HTTP username or password' ),
 					'text'  => __( 'The server asks for a username and password (HTTP authentication) before WordPress is reached, and it refused the ones you entered.' ),
@@ -183,6 +197,27 @@ final class XML_RPC_Validator_Diagnosis {
 					__( 'Check that the address is right and that the site runs WordPress.' ),
 					__( 'Look in your security plugin for a setting that blocks or disables XML-RPC.' ),
 					__( 'Ask your host whether they block or redirect xmlrpc.php.' ),
+				),
+			);
+		}
+		if ( $status >= 300 && $status < 400 && ! $is_endpoint ) {
+			return array(
+				'title' => __( 'The site redirects too many times' ),
+				/* translators: %s: URL. */
+				'text'  => sprintf( __( 'xmlrpc.php is not at its usual address. The page that should say where it is keeps redirecting, last at %s.' ), self::line( $context['url'], 300 ) ),
+				'steps' => array(
+					__( 'Open the address in a private browser window. If it does not open there either, ask your host to correct the redirects.' ),
+					__( 'If it opens, enter the address that the browser shows in the end.' ),
+				),
+			);
+		}
+		if ( $status >= 300 && $status < 400 && '' !== $context['location'] && xml_rpc_validator_make_absolute_url( $context['location'], $context['url'] ) === $context['url'] ) {
+			return array(
+				'title' => __( 'The site redirects to itself' ),
+				'text'  => __( 'Requests to xmlrpc.php are sent on to the same address again and again, so nobody gets an answer.' ),
+				'steps' => array(
+					__( 'This often happens when both the site and Cloudflare (or another proxy) switch visitors to HTTPS. In Cloudflare, set SSL/TLS to Full.' ),
+					__( 'Otherwise look for two redirect rules that work against each other, or ask your host.' ),
 				),
 			);
 		}
@@ -221,7 +256,8 @@ final class XML_RPC_Validator_Diagnosis {
 				),
 			);
 		}
-		if ( $status >= 520 && $status <= 530 ) {
+		// Other providers use these numbers too, with other meanings.
+		if ( $status >= 520 && $status <= 530 && ( 0 === strpos( $context['firewall'], 'cloudflare' ) || '' !== $context['ray'] ) ) {
 			return array(
 				/* translators: %d: HTTP status code. */
 				'title' => sprintf( __( 'Cloudflare cannot reach the site (%d)' ), $status ),
@@ -383,12 +419,12 @@ final class XML_RPC_Validator_Diagnosis {
 					);
 				}
 				return array(
-					'title' => __( 'The site did not accept the username or password' ),
-					'text'  => __( 'XML-RPC works, but signing in failed.' ),
+					'title' => __( 'The site refused the sign-in' ),
+					'text'  => __( 'XML-RPC works, but signing in failed. Usually the username or password is wrong. The site’s own message is under “Technical details”.' ),
 					'steps' => array(
 						__( 'Check the username and password by signing in to the site in a browser.' ),
 						__( 'If the site uses two-factor sign-in, create an application password under Users → Profile and use that.' ),
-						__( 'Some security plugins lock an account after several failed attempts. Wait a while, then try again.' ),
+						__( 'Some security plugins block an account or an IP address after several failed attempts. Wait a while, then try again.' ),
 					),
 				);
 			case 405:
@@ -407,6 +443,17 @@ final class XML_RPC_Validator_Diagnosis {
 					'steps' => array( __( 'Try again with an administrator account.' ) ),
 				);
 			case 500:
+				// WordPress names the file it could not save, in any language. A crash does not.
+				if ( 'metaWeblog.newMediaObject' === $method && false !== strpos( $error->get_error_message(), 'xml-rpc-validator-test-' ) ) {
+					return array(
+						'title' => __( 'The site could not save the test image' ),
+						'text'  => __( 'WordPress received the file but could not store it. The site’s own message is under “Technical details”.' ),
+						'steps' => array(
+							__( 'Ask your host to check that WordPress may write to the folder wp-content/uploads and that there is disk space left.' ),
+							__( 'Check that the site accepts JPEG images.' ),
+						),
+					);
+				}
 				return array(
 					'title' => __( 'The site has a server error' ),
 					'text'  => __( 'WordPress stopped with an error while it was handling the request. Usually a plugin or the theme causes this.' ),
@@ -440,7 +487,7 @@ final class XML_RPC_Validator_Diagnosis {
 	private static function explain_code( $error ) {
 		switch ( (string) $error->get_error_code() ) {
 			case 'http_request_failed':
-				return self::explain_connection( self::curl_error( $error->get_error_message() ) );
+				return self::explain_connection( self::curl_error( $error->get_error_message() ), $error->get_error_message() );
 			case 'time_budget_exceeded':
 				return array(
 					'title' => __( 'The site is too slow to answer' ),
@@ -453,10 +500,21 @@ final class XML_RPC_Validator_Diagnosis {
 			case 'unsafe_url':
 				return array(
 					'title' => __( 'This address cannot be checked' ),
-					'text'  => self::line( $error->get_error_message(), 600 ),
+					'text'  => self::message( $error ),
 					'steps' => array(
 						__( 'Check the address for typing errors.' ),
 						__( 'The site must be reachable from the internet. Sites on your own computer or office network cannot be checked.' ),
+					),
+				);
+			case 'unsafe_url_from_site':
+				$context = self::error_context( $error );
+				return array(
+					'title' => __( 'The site names an address that cannot be checked' ),
+					/* translators: %s: URL. */
+					'text'  => sprintf( __( 'The site sends apps to %s. That address does not exist, or it is not open to the internet.' ), self::line( $context['url'], 300 ) ),
+					'steps' => array(
+						__( 'In WordPress, open Settings → General and correct the WordPress Address and the Site Address.' ),
+						__( 'If they are right, look for a redirect to that address and remove it.' ),
 					),
 				);
 			case 'insecure_redirect':
@@ -473,13 +531,13 @@ final class XML_RPC_Validator_Diagnosis {
 			case 'proxy_in_use':
 				return array(
 					'title' => __( 'The validator cannot run on this server' ),
-					'text'  => self::line( $error->get_error_message(), 600 ),
+					'text'  => self::message( $error ),
 					'steps' => array( __( 'This is a problem with the validator, not with your site. Please tell whoever runs this page.' ) ),
 				);
 			case 'missing_credentials':
 				return array(
 					'title' => __( 'Username and password needed' ),
-					'text'  => self::line( $error->get_error_message(), 600 ),
+					'text'  => self::message( $error ),
 				);
 			case '1000000': // NO_RSD_FOUND
 				return array(
@@ -530,6 +588,20 @@ final class XML_RPC_Validator_Diagnosis {
 						__( 'Otherwise turn plugins off one at a time, then try a default theme.' ),
 					),
 				);
+			case 'wrong_content_type':
+				return array(
+					'title' => __( 'The reply has the wrong Content-Type' ),
+					'text'  => __( 'The XML-RPC reply itself is correct, but the site does not mark it as XML, so apps may refuse it. The type it sends is under “Technical details”.' ),
+					'steps' => array(
+						__( 'A plugin that sends output too early can cause this. Turn plugins off one at a time to find it.' ),
+						__( 'Otherwise ask your host whether a server or proxy rule changes the Content-Type of xmlrpc.php. It should be text/xml.' ),
+					),
+				);
+			case 'reply_too_large':
+				return array(
+					'title' => __( 'The reply is too large to check' ),
+					'text'  => __( 'The site answered, but with more data than this validator reads. This does not mean that something is wrong with the site.' ),
+				);
 			case '1000008': // XMLRPC_RESPONSE_MALFORMED_2
 			case '1000009': // XMLRPC_RESPONSE_CONTAINS_INVALID_CHARACTERS
 				return array(
@@ -562,8 +634,8 @@ final class XML_RPC_Validator_Diagnosis {
 		return self::unknown( $error );
 	}
 
-	/** The connection failed. $number: curl's error number. */
-	private static function explain_connection( $number ) {
+	/** The connection failed. $number: curl's error number, or 0. */
+	private static function explain_connection( $number, $message ) {
 		if ( in_array( $number, self::$certificate_errors, true ) ) {
 			return array(
 				'title' => __( 'The site’s security certificate has a problem' ),
@@ -611,20 +683,38 @@ final class XML_RPC_Validator_Diagnosis {
 				'steps' => array( __( 'Turn off compression (gzip or Brotli) in your caching plugin, or ask your host to check it.' ) ),
 			);
 		}
+		if ( in_array( $number, array( 1, 8 ), true ) || false !== strpos( $message, 'Missing header/body separator' ) ) {
+			return array(
+				'title' => __( 'The site’s answer could not be read' ),
+				'text'  => __( 'Something answered at this address, but not in the way a web server does.' ),
+				'steps' => array(
+					__( 'Check the address, and the port number if you entered one.' ),
+					__( 'If they are right, send your host the technical details below.' ),
+				),
+			);
+		}
+		$steps = array(
+			__( 'Check the address for typing errors, and that the site opens in a browser.' ),
+			__( 'If it opens for you, ask your host whether they block requests from other servers.' ),
+		);
+		if ( in_array( $number, array( 5, 6, 7 ), true ) ) {
+			return array(
+				'title' => __( 'The site could not be reached' ),
+				'text'  => __( 'No connection to the server was possible.' ),
+				'steps' => $steps,
+			);
+		}
 		return array(
-			'title' => __( 'The site could not be reached' ),
-			'text'  => __( 'No connection to the server was possible.' ),
-			'steps' => array(
-				__( 'Check the address for typing errors, and that the site opens in a browser.' ),
-				__( 'If it opens for you, ask your host whether they block requests from other servers.' ),
-			),
+			'title' => __( 'The connection failed' ),
+			'text'  => __( 'The request did not get an answer. The reason is under “Technical details”.' ),
+			'steps' => $steps,
 		);
 	}
 
 	private static function unknown( $error ) {
 		return array(
 			'title' => __( 'The check failed' ),
-			'text'  => self::line( $error->get_error_message(), 600 ),
+			'text'  => self::message( $error ),
 			'steps' => array(
 				__( 'Look in your security plugin for a setting that blocks or disables XML-RPC.' ),
 				__( 'Ask your host whether they block xmlrpc.php, and send them the technical details below.' ),
@@ -647,7 +737,30 @@ final class XML_RPC_Validator_Diagnosis {
 	 */
 	public static function line( $text, $max = 200 ) {
 		global $xml_rpc_validator_utils;
-		return self::clean( $xml_rpc_validator_utils->redact( (string) $text ), $max );
+		$text = self::clean( $xml_rpc_validator_utils->redact( (string) $text ), PHP_INT_MAX );
+		// Again, because clean() can turn other characters into the spaces of a password.
+		return self::clean( $xml_rpc_validator_utils->redact( $text ), $max );
+	}
+
+	/** Errors whose text the validator wrote itself. The numbers are 1000000 to 1000011. */
+	private static $own_errors = array( 'unsafe_url', 'unsafe_url_from_site', 'insecure_redirect', 'time_budget_exceeded', 'transport_unavailable', 'tls_unavailable', 'proxy_in_use', 'missing_credentials', 'invalid_method', 'invalid_content_type', 'blocked_xmlrpc', 'wrong_content_type', 'reply_too_large' );
+
+	private static function is_own( $error ) {
+		$context = self::error_context( $error );
+		$code    = (string) $error->get_error_code();
+		if ( isset( $context['kind'] ) && 'fault' === $context['kind'] ) {
+			return false; // the site chose both the code and the text
+		}
+		return in_array( $code, self::$own_errors, true ) || preg_match( '/^10000(0\d|1[01])$/', $code );
+	}
+
+	/**
+	 * An error's message on one line. The validator's own sentences stay whole: a
+	 * gap in one would give away a password like "wordpress". Remote text must
+	 * therefore never be part of them (see content_type in technical()).
+	 */
+	public static function message( $error, $max = 600 ) {
+		return self::is_own( $error ) ? self::clean( $error->get_error_message(), $max ) : self::line( $error->get_error_message(), $max );
 	}
 
 	private static function clean( $text, $max ) {
@@ -686,11 +799,13 @@ final class XML_RPC_Validator_Diagnosis {
 		$context = self::error_context( $error );
 		$lines   = array();
 		/* translators: 1: error code, 2: error message. */
-		$lines[] = sprintf( __( 'Error %1$s: %2$s' ), self::line( $error->get_error_code(), 80 ), self::line( $error->get_error_message(), 600 ) );
+		$lines[] = sprintf( __( 'Error %1$s: %2$s' ), self::line( $error->get_error_code(), 80 ), self::message( $error ) );
 		$data    = $error->get_error_data();
-		$info    = is_array( $data ) ? ( isset( $data['info'] ) ? $data['info'] : '' ) : $data;
-		if ( is_scalar( $info ) && '' !== (string) $info ) {
-			$lines[] = self::line( $info, 3000 );
+		if ( is_string( $data ) && '' !== $data ) {
+			$lines[] = self::is_own( $error ) ? self::clean( $data, 3000 ) : self::line( $data, 3000 );
+		}
+		if ( is_array( $data ) && isset( $data['content_type'] ) ) {
+			$lines[] = 'Content-Type: ' . ( '' !== $data['content_type'] ? self::line( $data['content_type'] ) : __( '(none)' ) );
 		}
 		if ( ! empty( $context['url'] ) ) {
 			/* translators: %s: URL. */

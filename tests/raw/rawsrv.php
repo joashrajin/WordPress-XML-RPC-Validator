@@ -53,6 +53,8 @@ while (true) {
     sleep((int)(getenv('STALL') ?: 8));
     $junk = 'this is not gzip at all, just text';
     $resp = "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Encoding: gzip\r\nContent-Length: " . strlen($junk) . "\r\nConnection: close\r\n\r\n" . $junk;
+  } elseif ($route === 'banner') {
+    $resp = "SSH-2.0-OpenSSH_9.6\r\n"; // not a web server
   } elseif ($route === 'hangup') {
     $resp = ''; // closes without a reply
   } elseif ($route === 'cut') {

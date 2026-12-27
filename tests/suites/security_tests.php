@@ -195,25 +195,34 @@ if ( $f2 ) {
 		check( 'ok' === $d['status'] && false === strpos( $a['body'], $PASS ) && false === strpos( $a['body'], $basic_pass ), 'AJAX reply (log included) contains no password', $d['status'] . ( $d['message'] ?? '' ) );
 	}
 }
+$before = evil_log_lines(); // the log also has lines of earlier runs
 list( $r ) = step1( 'http://localhost:' . $EVIL_PORT . '/redir-record/', array( 'enable_401_auth' => 'yes', 'HTTP_auth_user_login' => $basic_user, 'HTTP_auth_user_pass' => $basic_pass ) );
-$tail = evil_log_tail( 40 );
+$new  = evil_log_lines() - $before;
+$tail = $new > 0 ? evil_log_tail( $new ) : '';
 $last = strrpos( $tail, '/record/' );
 $seg  = false === $last ? '' : substr( $tail, $last );
 check( '' !== $seg && false === stripos( $seg, 'authorization' ), 'Basic credentials are not sent to another host after a redirect', '' === $seg ? 'record endpoint not reached' : '' );
 
-// ---- 12. Rate limits (real values) and slot cleanup ---------------------------------------
+// ---- 12. Rate limits (real number, longer window) and slot cleanup ---------------------------------------
 wpcli( 'host', array( 'flush-transients' ) );
 wpcli( 'host', array( 'option-set', 'xrv_e2e_strict_limits', '1' ) );
+// The real window of 10 minutes could end between two of these checks.
+wpcli( 'host', array( 'eval', 'update_option( "xrv_e2e_limit_overrides", array( "check_window" => 86400 ) );' ) );
 $limited_at = 0;
 for ( $i = 1; $i <= 12; $i++ ) {
 	list( $r ) = step1( $EVIL . '/record/xmlrpc.php' );
 	if ( $r && false !== stripos( main_text( $r['body'] ), 'Too many checks' ) ) { $limited_at = $i; break; }
 }
+wpcli( 'host', array( 'option-delete', 'xrv_e2e_limit_overrides' ) );
 wpcli( 'host', array( 'option-delete', 'xrv_e2e_strict_limits' ) );
 wpcli( 'host', array( 'flush-transients' ) );
 check( 11 === $limited_at, 'step 1 is rate limited after 10 checks per IP', $limited_at ? "limited at attempt $limited_at" : 'never limited' );
 $slots = wpcli( 'host', array( 'eval', 'global $wpdb; echo (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name LIKE \'xrv_slot_%\'" );' ) );
 check( '0' === $slots, 'concurrency slots are released after each request', "$slots slot row(s) left" );
+// When the visitor has gone, PHP ends while WordPress sends the buffered page during shutdown.
+wpcli( 'host', array( 'eval', 'require_once WP_PLUGIN_DIR . "/xml-rpc-validator/commons.php"; XML_RPC_Validator_Limits::acquire_slot(); add_action( "shutdown", function () { exit; }, 1 );' ) );
+$slots = wpcli( 'host', array( 'eval', 'global $wpdb; echo (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name LIKE \'xrv_slot_%\'" );' ) );
+check( '0' === $slots, 'a slot is released when the visitor closes the page during the check', "$slots slot row(s) left" );
 
 // ---- 13. Page passwords are respected -------------------------------------------------------
 $pid = (int) $env['VALIDATOR_PAGE_ID'];
@@ -470,7 +479,7 @@ check( false === stripos( $ctlc, 'no-store' ) && false !== stripos( $vpc, 'no-st
 
 wpcli( 'host', array( 'flush-transients' ) );
 wpcli( 'host', array( 'option-set', 'xrv_e2e_strict_limits', '1' ) );
-wpcli( 'host', array( 'eval', 'update_option( "xrv_e2e_limit_overrides", array( "target_max" => 2 ) );' ) );
+wpcli( 'host', array( 'eval', 'update_option( "xrv_e2e_limit_overrides", array( "target_max" => 2, "target_window" => 86400 ) );' ) );
 $basic = array( 'enable_401_auth' => 'yes', 'HTTP_auth_user_login' => 'u', 'HTTP_auth_user_pass' => 'Basic-Secret-9x' );
 $res = array();
 for ( $i = 0; $i < 3; $i++ ) {
@@ -484,4 +493,4 @@ wpcli( 'host', array( 'option-delete', 'xrv_e2e_strict_limits' ) );
 wpcli( 'host', array( 'flush-transients' ) );
 check( 'ok,ok,target-limited,ok-without-basic' === implode( ',', $res ), 'step 1 with HTTP Basic credentials counts against the target site (without them it does not)', implode( ',', $res ) );
 
-finish( 73 );
+finish( 74 );

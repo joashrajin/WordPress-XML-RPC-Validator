@@ -236,12 +236,20 @@ elseif ( 'check_step1' === $xrv_action ) :
 			$http_client = $make_client( $http_url );
 			$http_result = $http_client->find_and_validate_xmlrpc_endpoint();
 			// If plain HTTP fails as well, show what the site said over HTTP, unless it
-			// said nothing, or only "not here" while the HTTPS error has a clear cause.
+			// said nothing, only sent the visitor back to HTTPS, or said "not here" while
+			// the HTTPS error has a clear cause.
 			$keep_https = false;
-			if ( is_wp_error( $http_result ) ) {
+			if ( ! is_wp_error( $http_result ) ) {
+				$https_problem           = XML_RPC_Validator_Diagnosis::explain( $xmlrpcEndpointURL );
+				$http_client->warnings[] = sprintf(
+					/* translators: %s: what went wrong over HTTPS. */
+					__( 'HTTPS did not work, so this check used plain HTTP. Apps that use the https:// address will fail. Reason: %s.' ),
+					$https_problem['title']
+				);
+			} else {
 				$no_answer    = in_array( $http_result->get_error_code(), array( 'http_request_failed', 'time_budget_exceeded', 'unsafe_url' ), true );
 				$clear_reason = 'insecure_redirect' === $xmlrpcEndpointURL->get_error_code() || XML_RPC_Validator_Diagnosis::is_certificate_error( $xmlrpcEndpointURL );
-				$keep_https   = $no_answer || ( $clear_reason && XML_RPC_Validator_Diagnosis::is_weak( $http_result ) );
+				$keep_https   = $no_answer || XML_RPC_Validator_Diagnosis::is_https_redirect( $http_result ) || ( $clear_reason && XML_RPC_Validator_Diagnosis::is_weak( $http_result ) );
 			}
 			if ( ! $keep_https ) {
 				$unescaped_site_url = $http_url;
