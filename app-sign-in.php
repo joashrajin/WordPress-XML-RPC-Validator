@@ -292,13 +292,17 @@ final class XML_RPC_Validator_App_Sign_In {
 
 	/**
 	 * Whether this is the first page of the REST API. Some sites remove parts of it, so one is
-	 * enough when it is all that the site sent. A web page can have objects with one of these names.
+	 * enough when it is all that the site sent. A web page can have an object with one of these
+	 * names in it, so with other text around it there must be two.
 	 */
 	private static function is_api( $data, $is_alone ) {
-		if ( $is_alone ) {
-			return is_array( $data ) && ( isset( $data['namespaces'] ) || isset( $data['authentication'] ) || isset( $data['routes'] ) );
+		if ( ! is_array( $data ) ) {
+			return false;
 		}
-		return is_array( $data ) && ! self::missing( $data, array( 'namespaces' ) ) && ( isset( $data['authentication'] ) || isset( $data['routes'] ) );
+		if ( $is_alone ) {
+			return isset( $data['namespaces'] ) || isset( $data['authentication'] ) || isset( $data['routes'] );
+		}
+		return count( array_filter( array_intersect_key( $data, array_flip( array( 'namespaces', 'authentication', 'routes' ) ) ), 'is_array' ) ) > 1;
 	}
 
 	/**

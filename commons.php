@@ -1293,7 +1293,7 @@ class xml_rpc_validator_utils {
 	/** A text as it can look inside of a JSON string: "/" or "\/", and letters or \u00eb. */
 	private static function json_forms( $text ) {
 		$forms = array();
-		foreach ( array( 0, JSON_HEX_TAG, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT ) as $hex ) {
+		foreach ( array( 0, JSON_HEX_TAG, JSON_HEX_TAG | JSON_HEX_AMP, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT ) as $hex ) {
 			foreach ( array( 0, JSON_UNESCAPED_SLASHES, JSON_UNESCAPED_UNICODE, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ) as $unescaped ) {
 				$json = json_encode( $text, $hex | $unescaped );
 				if ( is_string( $json ) ) {
@@ -1305,6 +1305,33 @@ class xml_rpc_validator_utils {
 			}
 		}
 		return array_unique( $forms );
+	}
+
+	/** A text as it can look in HTML. PHP writes &#039;, other languages do not. */
+	private static function html_forms( $text ) {
+		$forms = array(
+			htmlspecialchars( $text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8' ),
+			htmlspecialchars( $text, ENT_COMPAT | ENT_HTML401, 'UTF-8' ),
+			htmlspecialchars( $text, ENT_NOQUOTES, 'UTF-8' ),
+		);
+		foreach ( array( '&#39;', '&#x27;', '&apos;' ) as $quote ) {
+			$forms[] = str_replace( '&#039;', $quote, $forms[0] );
+		}
+		$forms[] = str_replace( array( '&#039;', '&quot;' ), array( '&#39;', '&#34;' ), $forms[0] );
+		return array_unique( $forms );
+	}
+
+	/** The start of a long text, as PHP shows it in the list of calls after a crash: 'abcd EFGH ijkl ...' */
+	private static function trace_forms( $text ) {
+		if ( strlen( $text ) <= 15 ) {
+			return array();
+		}
+		$start   = substr( $text, 0, 15 );
+		$escaped = ''; // since PHP 8
+		foreach ( str_split( $start ) as $byte ) {
+			$escaped .= '\\' === $byte ? '\\\\' : ( $byte < ' ' || $byte > '~' ? sprintf( '\\x%02X', ord( $byte ) ) : $byte );
+		}
+		return array( $start . '...', $escaped . '...' );
 	}
 
 	/** All the ways in which a site may write these passwords, the longest first. */
@@ -1324,21 +1351,20 @@ class xml_rpc_validator_utils {
 		$needles = array();
 		foreach ( $secrets as $secret ) {
 			$slashed = addslashes( $secret ); // as WordPress keeps what it receives
-			$forms   = array(
-				$secret,
-				$slashed,
-				addcslashes( $secret, "'\\" ), // var_export()
-				htmlspecialchars( $secret, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8' ),
-				htmlspecialchars( $secret, ENT_COMPAT | ENT_HTML401, 'UTF-8' ),
-				htmlspecialchars( $secret, ENT_NOQUOTES, 'UTF-8' ),
-				base64_encode( $secret ),
-				rawurlencode( $secret ),
-				urlencode( $secret ),
+			$base64  = base64_encode( $secret );
+			$texts   = array( $secret, $slashed, addcslashes( $secret, "'\\" ), addcslashes( $slashed, "'\\" ) ); // the last two: var_export()
+			$forms   = array_merge( array( $base64 ), self::json_forms( $base64 ) );
+			foreach ( array_unique( array_merge( $texts, self::trace_forms( $secret ), self::trace_forms( $slashed ) ) ) as $text ) {
+				$forms = array_merge( $forms, array( $text ), self::html_forms( $text ) );
+			}
+			foreach ( array_unique( $texts ) as $text ) {
+				$forms[] = rawurlencode( $text );
+				$forms[] = urlencode( $text );
 				// The same as JavaScript, and as browsers, Java and Python write them.
-				strtr( rawurlencode( $secret ), array( '%21' => '!', '%27' => "'", '%28' => '(', '%29' => ')', '%2A' => '*' ) ),
-				strtr( urlencode( $secret ), array( '%2A' => '*', '%7E' => '~' ) ),
-			);
-			foreach ( array_unique( array( $secret, $slashed, base64_encode( $secret ) ) ) as $text ) {
+				$forms[] = strtr( rawurlencode( $text ), array( '%21' => '!', '%27' => "'", '%28' => '(', '%29' => ')', '%2A' => '*' ) );
+				$forms[] = strtr( urlencode( $text ), array( '%2A' => '*', '%7E' => '~' ) );
+			}
+			foreach ( array_unique( array( $secret, $slashed ) ) as $text ) {
 				foreach ( self::json_forms( $text ) as $json ) {
 					$forms[] = $json;
 					$forms[] = htmlspecialchars( $json, ENT_QUOTES, 'UTF-8' ); // in an HTML attribute

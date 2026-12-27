@@ -412,7 +412,7 @@ for ( $i = 0; $i < 60; $i++ ) {
 }
 foreach ( array( 'Secret/"With" \'all\' <of> & \\ it', "T\u{EB}st-p\u{E4}ss/2026" ) as $password ) {
 	foreach ( array( $password, addslashes( $password ) ) as $text ) {
-		foreach ( array( 0, JSON_UNESCAPED_SLASHES, JSON_UNESCAPED_UNICODE, JSON_HEX_TAG | JSON_UNESCAPED_SLASHES, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT ) as $flags ) {
+		foreach ( array( 0, JSON_UNESCAPED_SLASHES, JSON_UNESCAPED_UNICODE, JSON_HEX_TAG | JSON_UNESCAPED_SLASHES, JSON_HEX_TAG | JSON_HEX_AMP, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT ) as $flags ) {
 			$json        = json_encode( $text, $flags );
 			$o['json'][] = $redact( $password, $json ) . $redact( $password, str_replace( array( '\u00eb', '\u00e4' ), array( '\u00EB', '\u00E4' ), $json ) ) . $redact( $password, htmlspecialchars( $json, ENT_QUOTES ) );
 		}
@@ -420,6 +420,28 @@ foreach ( array( 'Secret/"With" \'all\' <of> & \\ it', "T\u{EB}st-p\u{E4}ss/2026
 	$o['json'][] = '"' . $redact( $password, addslashes( $password ) ) . '""' . $redact( $password, trim( var_export( $password, true ), "'" ) ) . '"&quot;[REDACTED]&quot;';
 }
 $o['json']  = array_unique( $o['json'] );
+foreach ( array( "Marie's-\"Shop\"-2026", 'back\\slash & more <x>', 'abcd EFGH ijkl MNOP qrst UVWX' ) as $password ) {
+	$slashed = addslashes( $password ); // WordPress keeps what it receives like this, and plugins print that
+	$printed = array( esc_html( $slashed ), esc_html( var_export( $password, true ) ), var_export( $slashed, true ), http_build_query( array( $slashed ) ), rawurlencode( $slashed ) );
+	foreach ( array( '&#39;', '&#x27;', '&apos;' ) as $quote ) {
+		$printed[] = str_replace( '&#039;', $quote, esc_html( $password ) );
+	}
+	foreach ( $printed as $text ) {
+		$o['printed'][] = str_replace( array( "'", '&#039;', '0=' ), '', $redact( $password, $text ) );
+	}
+}
+$o['printed'] = array_unique( $o['printed'] );
+$crash = function ( $password ) {
+	return ( new Exception( 'x' ) )->getTraceAsString();
+};
+$o['ignored'] = ini_set( 'zend.exception_ignore_args', '0' );
+foreach ( array( 'abcd EFGH ijkl MNOP', 'Kx7mPq2RtVw9Lz4N', "T\u{EB}st'\\p\u{E4}ss/2026-x" ) as $password ) {
+	foreach ( array( $password, addslashes( $password ) ) as $text ) {
+		$trace        = $crash( $text );
+		$o['trace'][] = preg_match( "/'\[REDACTED\]'/", $redact( $password, $trace ) ) && strpos( $redact( $password, esc_html( $trace ) ), '&#039;[REDACTED]&#039;' );
+	}
+}
+$o['trace'] = array_unique( $o['trace'] );
 $o['line']  = XML_RPC_Validator_Diagnosis::line( "a\r\n1. forged\x00\x1b[31m\u{2028}b" );
 $o['cut']   = XML_RPC_Validator_Diagnosis::line( str_repeat( "\u{E9}", 100 ), 101 );
 $o['latin'] = XML_RPC_Validator_Diagnosis::line( "Acc\xE8s refus\xE9" );
@@ -529,6 +551,8 @@ foreach ( array(
 	'<html><script>window.Laravel = {"csrfToken":"x"}; const Ziggy = {"url":"x","routes":{"login":{"uri":"login"}}};</script></html>',
 	'<html><script>const Ziggy = {"url":"x","routes":{"login":{"uri":"login"}}};</script></html>',
 	'{"code":"rest_no","message":"x","data":{"name":"y"}}',
+	'Warning: y' . str_replace( '"namespaces":["wp/v2"]', '"namespaces":{"1":"wp/v2"}', wp_json_encode( json_decode( $some( array() ), true ), JSON_UNESCAPED_SLASHES ) ),
+	'Warning: z' . $some( array( 'namespaces' ) ),
 ) as $body ) {
 	$found                = $check( $site( $S, array( 200, $body ) ) );
 	$o['app']['bodies'][] = $says( $found ) . ( is_wp_error( $found ) ? ' | ' . implode( ' ', XML_RPC_Validator_Diagnosis::technical( $found ) ) : '' );
@@ -694,14 +718,15 @@ $later = array_map( $title, $app['later'] );
 check( array( 'WordPress refused the HTTP username or password', 'WordPress refused the HTTP username or password', 'Application passwords need HTTPS', 'The REST API refuses visitors who are not signed in (401)' ) === array_slice( $later, 6 ), 'an HTTP username that WordPress refuses is named, also when http:// was entered', json_encode( $later ) );
 check( array( 'The page was not found (404)', 'The site redirects too many times', 'The site redirects too many times', 'The REST API was not found', 'The site’s redirect leads nowhere (302)', 'The site redirects to a very long address' ) === array_map( $title, $app['pages'] ), 'a page that is not there or never ends is named', json_encode( $app['pages'] ) );
 check( array( false, true ) === $t( 'same' ), '"for the same reason" is only said when the page itself could not be reached', json_encode( $t( 'same' ) ) );
-$b = $app['bodies'] + array_fill( 0, 24, '' );
+$b = $app['bodies'] + array_fill( 0, 26, '' );
 check( 0 === strpos( $b[0], 'Extra text comes after' ) && false !== strpos( $b[0], 'Text after the reply: Fatal error: Uncaught Error in plugin.php' ) && 0 === strpos( $b[1], 'Extra text comes after' ) && 0 === strpos( $b[4], 'Extra text comes after' ) && 0 === strpos( $b[8], 'Extra text comes after' ), 'text after the reply is found, also with braces in it', json_encode( array( $b[0], $b[1], $b[4], $b[8] ) ) );
 check( 0 === strpos( $b[2], 'Extra text comes after' ) && false !== strpos( $b[2], 'Text after the reply: <!-- Cached -->' ) && 0 === strpos( $b[3], 'https://' ), 'blank lines before the reply are not a problem', $b[2] . $b[3] );
-check( array( 'The REST API reply is not complete', 'The REST API reply is not complete', 'The REST API was not found', 'The REST API reply is not complete' ) === array_map( $title, array( $b[5], $b[6], $b[7], $b[23] ) ), 'a reply without its main parts, or empty, is not called a web page', json_encode( array( $b[5], $b[6], $b[7], $b[23] ) ) );
+check( array( 'The REST API reply is not complete', 'The REST API reply is not complete', 'The REST API was not found', 'The REST API reply is not complete' ) === array_map( $title, array( $b[5], $b[6], $b[7], $b[25] ) ), 'a reply without its main parts, or empty, is not called a web page', json_encode( array( $b[5], $b[6], $b[7], $b[25] ) ) );
 check( 3 === count( preg_grep( '/^Extra text comes (before|after) the REST API reply \| Turn plugins off.*UTF-8 without BOM.*\(invisible characters\)/u', array_slice( $b, 9, 3 ) ) ), 'text that cannot be seen is not called a PHP warning', json_encode( array_slice( $b, 9, 3 ) ) );
 check( 0 === strpos( $b[12], 'Extra text comes before' ) && false !== strpos( $b[12], '[28-Dec-2026] PHP Notice: x' ) && 0 === strpos( $b[13], 'The REST API was not found' ) && 0 === strpos( $b[14], 'https://' ), 'replies of all kinds are told apart', json_encode( array_slice( $b, 12, 3 ) ) );
 check( 3 === count( preg_grep( '/^Extra text comes before the REST API reply .*Text before the reply: (<script>var my_plugin = \{"ajax_url":"\/x"\};<\/script>|\{"debug":true\}\{"code":"x","message":"y"\}|<script>var a = \{"x": 1, y: \'"\'\}, b = \{"z": \[<\/script>) Address/', array_slice( $b, 15, 3 ) ) ), 'text before the reply is found, also with JSON in it', json_encode( array_slice( $b, 15, 3 ) ) );
 check( 2 === count( preg_grep( '/^Extra text comes before the REST API reply .*Text before the reply: Warning: (Mailer reply: \{"success":false,"error":\{"code":401,"type"\.\.\. in mailer\.php|x) Address/', array_slice( $b, 18, 2 ) ) ), 'the reply is found after a PHP warning with a part of an object, and in more than one line', json_encode( array_slice( $b, 18, 2 ) ) );
+check( 2 === count( preg_grep( '/^Extra text comes before the REST API reply .*Text before the reply: Warning: [yz] /', array_slice( $b, 23, 2 ) ) ), 'the reply is also found when a part of it was removed', json_encode( array_slice( $b, 23, 2 ) ) );
 check( array( 'The REST API was not found', 'The REST API was not found', 'The REST API answered with an error' ) === array_map( $title, array_slice( $b, 20, 3 ) ) && false !== strpos( $b[22], 'rest_no' ), 'a web page with a list of routes is not taken for the REST API', json_encode( array_slice( $b, 20, 3 ) ) );
 check( array( 'The reply is too large to check | ', 3 ) === $app['names'], 'a REST API reply with very many names is not decoded', json_encode( $app['names'] ) );
 check( 0 === strpos( (string) $app['second'], 'https://' ), 'a damaged reply does not end the check when the usual address works', (string) $app['second'] );
@@ -710,6 +735,8 @@ check( isset( $app['moved'][1] ) && 'The site could not be reached' === $title( 
 check( array( 'https://example.com', 'https://example.com/blog?x=http://a:1', '', '', '' ) === $app['address'], 'https:// is only tried for http:// without a port', json_encode( $app['address'] ) );
 check( array_merge( array_fill( 0, 9, 'https://example.com/x/' ), array( 'https://example.com/a../b' ), array_fill( 0, 3, 'https://example.com/wp-json' ) ) === $app['links'], 'the link to the REST API is found in pages of all kinds, but not in comments and scripts', json_encode( $app['links'] ) );
 check( array( '"[REDACTED]""[REDACTED]"&quot;[REDACTED]&quot;' ) === $t( 'json' ), 'a password is also recognised in JSON, and with backslashes before its quotes', json_encode( $t( 'json' ) ) );
+check( array( '[REDACTED]' ) === $t( 'printed' ), 'a password is also recognised as WordPress plugins print it', json_encode( $t( 'printed' ) ) );
+check( array( true ) === $t( 'trace' ), 'the start of a password is removed from the list of calls after a crash', json_encode( $t( 'trace' ) ) );
 check( array( '[...left out]', true ) === $t( 'redact_total' ), 'removing passwords cannot keep the server busy: the text is left out instead', json_encode( $t( 'redact_total' ) ) );
 check( is_numeric( $t( 'busy_site' ) ) && $t( 'busy_site' ) < 5, 'a hostile site does not keep the validator busy', "{$t( 'busy_site' )}s" );
 check( is_int( $t( 'tags' ) ) && $t( 'tags' ) > 60000 && $t( 'tags' ) <= 66000, 'only a limited part of a page reaches the HTML parser', $t( 'tags' ) . ' bytes' );
@@ -721,4 +748,4 @@ check( array( true, false, true, false ) === $t( 'plain' ), 'XML with very many 
 check( array_merge( array_fill( 0, 4, 'https://example.com/blog' ), array( 'https://example.com', 'https://example.com' ) ) === $t( 'base' ), 'the address of the site is found in what people paste', json_encode( $t( 'base' ) ) );
 check( is_numeric( $t( 'link_time' ) ) && $t( 'link_time' ) < 1, 'a hostile Link header does not make the search slow', "{$t( 'link_time' )}s" );
 
-finish( 190 );
+finish( 193 );
