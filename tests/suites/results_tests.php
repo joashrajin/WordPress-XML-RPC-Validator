@@ -434,7 +434,8 @@ $o['printed'] = array_unique( $o['printed'] );
 $crash = function ( $password ) {
 	return ( new Exception( 'x' ) )->getTraceAsString();
 };
-$o['ignored'] = ini_set( 'zend.exception_ignore_args', '0' );
+ini_set( 'zend.exception_ignore_args', '0' ); // PHP's own defaults. Its php.ini for live sites shows nothing of the values.
+ini_set( 'zend.exception_string_param_max_len', '15' );
 foreach ( array( 'abcd EFGH ijkl MNOP', 'Kx7mPq2RtVw9Lz4N', "T\u{EB}st'\\p\u{E4}ss/2026-x" ) as $password ) {
 	foreach ( array( $password, addslashes( $password ) ) as $text ) {
 		$trace        = $crash( $text );
