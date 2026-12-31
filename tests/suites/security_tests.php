@@ -94,7 +94,10 @@ check( $r && false !== strpos( log_div( $r['body'] ), '508' ), 'the validator sa
 list( $r ) = step1( $EVIL . '/dtd-rsd/' );
 check( $r && false !== stripos( main_text( $r['body'] ), 'document type declaration' ) && $r['elapsed'] < 15, 'RSD with a DTD is refused before parsing', $r ? "{$r['elapsed']}s" : '' );
 list( $r ) = step1( $EVIL . '/slow/xmlrpc.php' );
-check( $r && $r['elapsed'] >= 8 && $r['elapsed'] < 14, 'a stalling server is cut off by the 10 s request timeout', $r ? "{$r['elapsed']}s" : '' );
+// The time of that one request, from the report. The rest of the check can take 5 s more: PHP 7.4's test server sometimes
+// gives the next request to the process that is still asleep.
+$slow = $r && preg_match( '#1\. POST \S+/slow/xmlrpc\.php -> .{0,200}?\((\d+\.\d+) s\)#', main_text( $r['body'] ), $m ) ? (float) $m[1] : 0;
+check( $slow >= 8 && $slow < 11 && $r['elapsed'] < 18, 'a stalling server is cut off by the 10 s request timeout', $r ? "{$slow}s, the whole check {$r['elapsed']}s" : '' );
 list( $r ) = step1( $EVIL . '/deep-xml/xmlrpc.php' );
 check( $r && 200 === $r['code'] && strlen( $r['body'] ) < 1500000 && false !== strpos( $r['body'], 'site-footer' ), 'deeply nested response: page completes, stays small', $r ? strlen( $r['body'] ) . ' bytes, ' . $r['elapsed'] . 's' : '' );
 list( $r ) = step1( $EVIL . '/dup-ct/xmlrpc.php' );
