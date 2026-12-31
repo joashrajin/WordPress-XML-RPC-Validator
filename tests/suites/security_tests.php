@@ -94,7 +94,10 @@ check( $r && false !== strpos( log_div( $r['body'] ), '508' ), 'the validator sa
 list( $r ) = step1( $EVIL . '/dtd-rsd/' );
 check( $r && false !== stripos( main_text( $r['body'] ), 'document type declaration' ) && $r['elapsed'] < 15, 'RSD with a DTD is refused before parsing', $r ? "{$r['elapsed']}s" : '' );
 list( $r ) = step1( $EVIL . '/slow/xmlrpc.php' );
-check( $r && $r['elapsed'] >= 8 && $r['elapsed'] < 14, 'a stalling server is cut off by the 10 s request timeout', $r ? "{$r['elapsed']}s" : '' );
+// The time of that one request, from the report. The rest of the check can take 5 s more: PHP 7.4's test server sometimes
+// gives the next request to the process that is still asleep.
+$slow = $r && preg_match( '#1\. POST \S+/slow/xmlrpc\.php -> .{0,200}?\((\d+\.\d+) s\)#', main_text( $r['body'] ), $m ) ? (float) $m[1] : 0;
+check( $slow >= 8 && $slow < 11 && $r['elapsed'] < 18, 'a stalling server is cut off by the 10 s request timeout', $r ? "{$slow}s, the whole check {$r['elapsed']}s" : '' );
 list( $r ) = step1( $EVIL . '/deep-xml/xmlrpc.php' );
 check( $r && 200 === $r['code'] && strlen( $r['body'] ) < 1500000 && false !== strpos( $r['body'], 'site-footer' ), 'deeply nested response: page completes, stays small', $r ? strlen( $r['body'] ) . ' bytes, ' . $r['elapsed'] . 's' : '' );
 list( $r ) = step1( $EVIL . '/dup-ct/xmlrpc.php' );
@@ -295,6 +298,127 @@ check( is_array( $u ) && true === $u['pct_refused'], 'percent-encoded host arriv
 check( is_array( $u ) && ( 0 === strpos( (string) $u['idn'], 'http://xn--bcher-kva.example/' ) || false !== stripos( (string) $u['idn'], 'could not be resolved' ) ), 'international host names are converted to punycode before checking', is_array( $u ) ? (string) $u['idn'] : '' );
 
 
+// Replies that would keep the server busy, fill its memory or use up its traffic.
+$sent_log = E2E_BUILD . '/logs/raw.requests.log.sent';
+@unlink( $sent_log );
+$out  = wpcli( 'host', array( 'eval', <<<'PHP'
+set_time_limit( 60 );
+require_once WP_PLUGIN_DIR . '/xml-rpc-validator/commons.php';
+require_once WP_PLUGIN_DIR . '/xml-rpc-validator/diagnosis.php';
+$o   = array();
+$get = function ( $path ) use ( $rig ) {
+	$start = microtime( true );
+	$r     = XML_RPC_Validator_HTTP::request( $rig['RAW_URL'] . "/$path/" );
+	$time  = round( microtime( true ) - $start, 1 );
+	if ( is_wp_error( $r ) ) {
+		return array( $r->get_error_code(), $r->get_error_message(), $time );
+	}
+	$h = array();
+	foreach ( array( 'x-early', 'x-own', 'x-folded', 'x-trailer', 'set-cookie', 'transfer-encoding' ) as $name ) {
+		$h[] = xml_rpc_validator_header_value( $r, $name );
+	}
+	$body = wp_remote_retrieve_body( $r );
+	return array( wp_remote_retrieve_response_code( $r ), strlen( $body ) < 100 ? $body : strlen( $body ), $time, $h );
+};
+$private = array();
+foreach ( array( 'cpu_start', 'stopped', 'rounds', 'parts' ) as $name ) {
+	$private[ $name ] = new ReflectionProperty( 'XML_RPC_Validator_HTTP', $name );
+	if ( PHP_VERSION_ID < 80100 ) {
+		$private[ $name ]->setAccessible( true );
+	}
+}
+$used     = $private['cpu_start'];
+$trip     = $private['stopped'];
+$warnings = 0; // PHP 8 logs a warning for each header without a name, and for XML-RPC names and values that do not belong together
+$count    = function () use ( &$warnings ) { $warnings++; return true; };
+set_error_handler( $count, E_WARNING | E_NOTICE );
+foreach ( array( 'endless', 'nothing', 'chunkext', 'bytes', 'trailers', 'interim', 'headers', 'chunks', 'unpacks', 'twice', 'twice2', 'twice3', 'noname', 'cuthead' ) as $path ) {
+	$o[ $path ] = $get( $path );
+	if ( 'chunkext' === $path || 'bytes' === $path ) {
+		$o['then'][] = $get( 'chunks' )[0]; // the limit is for the whole check, not for each request
+	}
+	$private['rounds']->setValue( null, 0 );
+	$private['parts']->setValue( null, 0 );
+}
+restore_error_handler();
+$o['header_warnings'] = $warnings;
+$o['memory']          = memory_get_peak_usage( true ) >> 20;
+$before = $used->getValue();
+$used->setValue( null, $before - 100 );
+$o['cpu'] = $get( 'chunks' );
+$trip->setValue( null, '' );
+$o['cpu_transfer'] = XML_RPC_Validator_HTTP::on_progress( null, 0, 0 );
+$trip->setValue( null, '' );
+$used->setValue( null, $before );
+$o['cpu_transfer'] .= XML_RPC_Validator_HTTP::on_progress( null, 0, 0 );
+
+$warnings = 0;
+set_error_handler( $count, E_WARNING | E_NOTICE );
+foreach ( array(
+	str_repeat( '<i4/>', 1000 ),
+	'<member><name>a</name><value>1</value><value><array><data><member></member></data></array></value></member><member><value>2</value></member>',
+	'<member><name>a</name><name>b</name><value>1</value></member>',
+	'<member><name>a</name><value><struct></struct></value></member><struct></struct>',
+	'<member><value>1</value><name>a</name></member>',
+) as $inside ) {
+	foreach ( array( '', '<x><name>k</name></x>' ) as $outside ) {
+		$message = new XML_RPC_Validator_Message( "<methodResponse><params><param><value>$outside<struct>$inside</struct></value></param></params></methodResponse>" );
+		try {
+			$o['parsed'][] = $message->parse();
+		} catch ( Exception $e ) {
+			$o['parsed'][] = 'refused';
+		}
+	}
+}
+restore_error_handler();
+$o['warnings'] = $warnings;
+$xml = '<methodResponse><params><param><value><struct><member><name>a</name><value><struct><member><name>a</name><value><array><data><value><struct></struct></value><value><i4>1</i4></value></data></array></value></member><member><name> b </name><value> x </value></member></struct></value></member><member><name>c</name><value><boolean>1</boolean></value></member></struct></value></param></params></methodResponse>';
+$one = new XML_RPC_Validator_Message( $xml );
+$two = new IXR_Message( $xml );
+$o['same'] = $one->parse() && $two->parse() && $one->params === $two->params && 'x' === trim( $one->params[0]['a']['b'] );
+
+// 32,768 different method names that PHP keeps in the same place of a table.
+$names = array( '' );
+for ( $i = 0; $i < 15; $i++ ) {
+	foreach ( $names as $k => $name ) {
+		$names[ $k ] = $name . 'Ez';
+		$names[]     = $name . 'FY';
+	}
+}
+$check = new ReflectionMethod( 'Blog_Validator', 'checkAvailableMethods' );
+if ( PHP_VERSION_ID < 80100 ) {
+	$check->setAccessible( true );
+}
+$start        = microtime( true );
+$o['methods'] = array( $check->invoke( new Blog_Validator( 'http://127.0.0.1/' ), $names )->get_error_code(), 0 );
+$o['methods'][1] = round( microtime( true ) - $start, 1 );
+echo wp_json_encode( $o );
+PHP
+) );
+$b    = (array) json_decode( $out, true ) + array_fill_keys( array( 'endless', 'nothing', 'chunkext', 'trailers', 'interim', 'headers', 'chunks', 'unpacks', 'twice', 'twice2', 'twice3', 'bytes', 'noname', 'cuthead', 'cpu', 'parsed', 'methods' ), array( '', '', 99, array() ) ) + array( 'then' => array(), 'header_warnings' => 99, 'memory' => 999, 'warnings' => 99, 'same' => false, 'cpu_transfer' => '' );
+$sent = is_file( $sent_log ) ? file_get_contents( $sent_log ) : '';
+preg_match_all( '/^(\w+) (\d+)$/m', $sent, $m );
+$sent = array_combine( $m[1], array_map( 'intval', $m[2] ) );
+check( 200 === $b['endless'][0] && 2097152 === $b['endless'][1] && $b['endless'][2] < 5 && isset( $sent['endless'] ) && $sent['endless'] < 20000000, 'a page without end: the download stops at 2 MB', json_encode( array( $b['endless'], $sent ) ) );
+check( 200 === $b['unpacks'][0] && 2097152 === $b['unpacks'][1] && $b['unpacks'][2] < 3, 'a small file that unpacks to 30 MB: unpacking stops at 2 MB', json_encode( $b['unpacks'] ) );
+$codes = array();
+$times = array();
+foreach ( array( 'nothing', 'chunkext', 'bytes', 'trailers', 'interim', 'headers' ) as $path ) {
+	$codes[ $b[ $path ][0] ] = true;
+	$times[]                 = $b[ $path ][2];
+}
+check( array( 'reply_too_large' ) === array_keys( $codes ) && max( $times ) < 5 && isset( $sent['chunkext'], $sent['nothing'] ) && max( $sent ) < 400000000, 'endless headers, and data that is never part of a page, are stopped', json_encode( array( $codes, $times, $sent ) ) );
+check( array( 'time_budget_exceeded', 'time_budget_exceeded' ) === $b['then'], 'these limits are for the whole check, not for each request', json_encode( $b['then'] ) );
+check( array( 200, 'hello' ) === array_slice( $b['noname'], 0, 2 ) && array( '', '1' ) === array_slice( $b['noname'][3], 0, 2 ) && 0 === $b['header_warnings'], 'headers without a name are left out and do not fill the error log', json_encode( array( $b['noname'], $b['header_warnings'] ) ) );
+check( 'http_request_failed' === $b['cuthead'][0] && 0 === strpos( $b['cuthead'][1], 'cURL error 52:' ), 'a reply that ends inside its headers is not taken for an empty reply', json_encode( $b['cuthead'] ) );
+check( 'http_request_failed' === $b['twice'][0] && $b['twice'][1] === $b['twice2'][1] && $b['twice'][1] === $b['twice3'][1] && false !== strpos( $b['twice'][1], 'compressed more than once' ), 'a reply that is compressed twice is not unpacked', json_encode( array( $b['twice'], $b['twice2'], $b['twice3'] ) ) );
+check( array( 200, "5\r\nhello\r\n0\r\n\r\n" ) === array_slice( $b['chunks'], 0, 2 ) && array( '', '1', 'one two', '', '', '' ) === $b['chunks'][3], 'chunks are decoded once; interim replies, trailers and cookies are left out', json_encode( $b['chunks'] ) );
+check( $b['memory'] < 100, 'none of these replies needs much memory', $b['memory'] . ' MB' );
+check( 'time_budget_exceeded' === $b['cpu'][0] && '10' === $b['cpu_transfer'], 'a check that used too much processor time is stopped', json_encode( array( $b['cpu'], $b['cpu_transfer'] ) ) );
+check( array_fill( 0, 10, 'refused' ) === $b['parsed'] && 0 === $b['warnings'] && true === $b['same'], 'XML-RPC names and values that do not match are refused without filling the error log', json_encode( array( $b['parsed'], $b['warnings'], $b['same'] ) ) );
+check( 1000005 === $b['methods'][0] && $b['methods'][1] < 1, 'a hostile list of methods does not keep the server busy', json_encode( $b['methods'] ) );
+
+
 function wp_json_encode_safe( $v ) { return json_encode( $v, JSON_UNESCAPED_SLASHES ); }
 
 // ---- 15. Remote links, international names, concurrent counters, proxies, clean-up ------------
@@ -493,4 +617,4 @@ wpcli( 'host', array( 'option-delete', 'xrv_e2e_strict_limits' ) );
 wpcli( 'host', array( 'flush-transients' ) );
 check( 'ok,ok,target-limited,ok-without-basic' === implode( ',', $res ), 'step 1 with HTTP Basic credentials counts against the target site (without them it does not)', implode( ',', $res ) );
 
-finish( 74 );
+finish( 86 );

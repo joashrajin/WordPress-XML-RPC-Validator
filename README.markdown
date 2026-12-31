@@ -1,6 +1,6 @@
 # WordPress XML-RPC validator #
 
-WordPress plugin that checks the validity of the XML-RPC Endpoint of WordPress sites.
+WordPress plugin that checks the validity of the XML-RPC Endpoint of WordPress sites, and whether a site offers the sign-in that the current WordPress apps use.
 
 If you're having throubles login into your site by using one of the WordPress mobile apps, this plugin can help you to find the real cause of the issue. 
 
@@ -29,11 +29,14 @@ This plugin does the following:
 - If that fails, look for another endpoint: download the page, then find-download-parse the RSD Document
 - Verify that the methods the current WordPress apps use are available. Missing older methods only give a warning
 - No sign-in attempt is made in this step (any XML-RPC login, even with empty credentials, can count as a failed login on the target, e.g. on sites that use Application Passwords); authentication is tested in step two with your own credentials
+- Check whether the current WordPress apps can start to sign in. They use an application password, and find out how from the REST API. The validator follows the same steps as the apps: download the page, take the address of the REST API from its `Link` header or its `<link rel="https://api.w.org/">`, else try `/wp-json`, and read there where a visitor can approve an app. If http:// was entered and that is not enough, it tries https:// as well. This does not sign in either, so it cannot see whether the server removes the `Authorization` header from requests. The code is in app-sign-in.php
 
 = The result
 - When a check fails, the page says what is wrong and what to do about it. It tells apart, among others: a firewall (Cloudflare, Wordfence, Sucuri, Imperva, Imunify360, ModSecurity), a server password, request limits, redirects, server errors, certificate and connection problems, and text printed before the reply. These texts are in diagnosis.php
 - "Copy report" copies the result, the technical details and the requests that were made, without passwords, for a support ticket
-- A passed check means that XML-RPC is reachable and answers correctly, not that signing in works
+- XML-RPC and app sign-in have a result each. One can pass while the other fails
+- For app sign-in it tells apart, among others: a REST API that is blocked, hidden, limited to signed-in users or on a private site, a site without HTTPS, application passwords that are turned off (naming Wordfence, Hostinger Tools or FluentAuth when the site uses them), and a site that uses WordPress.com accounts instead
+- A passed check means that XML-RPC and the REST API are reachable and answer correctly, not that signing in works
 
 = Steps Two
 - Get the user blogs
@@ -45,8 +48,8 @@ This plugin does the following:
 The validator page is public and anyone can use it. To keep that from harming the
 host site or third parties, it:
 
-- only contacts public addresses: every request, redirect hop, RSD link and
-  endpoint is checked, and curl is made to connect to exactly the checked address
+- only contacts public addresses: every request, redirect hop, RSD link,
+  REST API link and endpoint is checked, and curl is made to connect to exactly the checked address
   (no loopback, private, link-local or cloud-metadata addresses). Host names
   that curl would rewrite before connecting (percent-escapes, hex/decimal IP
   forms) are refused, international names are converted to punycode first, and
@@ -56,10 +59,16 @@ host site or third parties, it:
   through a proxy (the proxy would resolve names itself), unless you opt in with
   the `xml_rpc_validator_allow_proxy` filter
 - refuses to run when the request itself comes from a validator (stops request loops)
-- limits each check: 10 s per request, 45 s per step, 2 MB per response, and
-  refuses RSD documents and XML-RPC responses that contain a DTD, and RSD
+- limits each check: 10 s per request, 45 s per step (and 3 s of processor time), 2048
+  bytes per address, 64 KB and 500 lines of headers. A download stops after 2 MB, also
+  when a small compressed file unpacks to more, and a reply that is compressed twice is
+  not unpacked. It refuses RSD documents and XML-RPC responses that contain a DTD, and RSD
   documents that declare an encoding that could hide one (such as UTF-7,
-  UTF-16 or ISO-2022)
+  UTF-16 or ISO-2022). So that a site cannot keep the parsers busy, it also refuses
+  XML with more than 20 attributes on one element and RSD documents over 64 KB, reads
+  only the `<link>`, `<meta>` and `<script>` tags of a page, and does not decode more than
+  256 KB of JSON (it asks the REST API for the needed fields instead). It lists the
+  first 1000 blogs of an account
 - rate limits per visitor (IPv4 address, or IPv6 /64), per target site and
   site-wide (step 1 with HTTP Basic credentials also counts against the target
   site), and caps how many checks run at once
@@ -122,9 +131,3 @@ not turn the features off on the server.
 
 `tests/run.sh` tests the plugin end to end on a throwaway WordPress; it also runs on every pull request.
 See [tests/README.md](tests/README.md) for settings and how to add a check.
-
-## External libs ##
-
-This plugin uses the following libs:
-
-- https://github.com/daniloercoli/php-mobile-useragent

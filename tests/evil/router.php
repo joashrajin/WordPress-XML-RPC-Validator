@@ -95,7 +95,7 @@ function rsd_to_own_xmlrpc( $name, $sub ) {
 
 // ---------------------------------------------------------------------------
 if ( ! preg_match( '#^/([a-z-]+)(?:/(.*))?$#', $path, $m ) ) {
-	return out( 200, 'text/plain; charset=UTF-8', "e2e evil stub. Fixtures: /loop/ /dtd-rsd/ /deep-xml/ /fault-html/ /emoji/ /redirect-internal/ /ct-html/ /dup-ct/ /relative-rsd/ /slow/ /record/\n" );
+	return out( 200, 'text/plain; charset=UTF-8', "e2e evil stub. Fixtures: /loop/ /dtd-rsd/ /deep-xml/ /fault-html/ /emoji/ /redirect-internal/ /ct-html/ /dup-ct/ /relative-rsd/ /long-rsd/ /slow/ /record/\n" );
 }
 $fixture = $m[1];
 $sub     = isset( $m[2] ) ? $m[2] : '';
@@ -266,6 +266,12 @@ switch ( $fixture ) {
 			return out( 200, 'text/xml; charset=UTF-8', rsd_doc( x( TARGET . '/xmlrpc.php' ), EVIL . '/relative-rsd/' ) );
 		}
 		return not_found(); // includes /relative-rsd/xmlrpc.php
+
+	case 'long-rsd': // a correct RSD document with 100 KB of spaces
+		if ( 'rsd.xml' === $sub ) {
+			return out( 200, 'text/xml; charset=UTF-8', rsd_doc( x( TARGET . '/xmlrpc.php' ), EVIL . '/long-rsd/' ) . str_repeat( ' ', 100000 ) );
+		}
+		return '' === $sub ? rsd_page( 'rsd.xml', 'e2e fixture: long-rsd' ) : not_found();
 
 	case 'gzbomb': // one "Content-Encoding: gzip" header, body gzip(gzip(xml + 20 MB of spaces)); inflating both layers costs ~20 MB
 		if ( 'xmlrpc.php' !== $sub ) {

@@ -266,6 +266,8 @@ p.submit_button input:active { transform: translateY(1px); }
 .xrv-banner.tick::before, .xrv-banner.cross::before { position: absolute; left: 0.9rem; top: 0.95rem; }
 
 /* ---------- Result of a check ---------- */
+.xml-rpc-validator-page .xrv-part { margin: 1.4rem 0 0.5rem; font-size: 1rem; font-weight: 700; line-height: 1.35; color: var(--heading); }
+.xml-rpc-validator-page #xmlrpc_validator_main > .xrv-part:first-child { margin-top: 0; }
 .xrv-result {
 	padding: 1rem 1.1rem;
 	border: 1px solid var(--border);
@@ -281,6 +283,7 @@ p.submit_button input:active { transform: translateY(1px); }
 
 .xrv-site { font-family: var(--mono); font-size: 0.82rem; }
 .xrv-title { display: block; margin-top: 0.25rem; font-size: 1.15rem; font-weight: 700; line-height: 1.35; color: var(--heading); }
+#xrv_app .xrv-title { margin-top: 0; }
 .xrv-text { margin-top: 0.55rem; }
 .xrv-steps-title { margin-top: 0.9rem; font-weight: 700; color: var(--heading); }
 .xrv-steps { margin: 0.3rem 0 0; padding-left: 1.2rem; }
@@ -293,7 +296,8 @@ p.submit_button input:active { transform: translateY(1px); }
 .xrv-details > div { margin-top: 0.4rem; font-family: var(--mono); }
 
 /* Deep-test rows show the same explanations outside a card. */
-p.xml_rpc_error { overflow-wrap: anywhere; }
+p.xml_rpc_error,
+[name="xml_rpc_single_site_form"] p { overflow-wrap: anywhere; }
 
 .xrv-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.7rem; margin: 1.1rem 0; }
 .xrv-actions .xrv-button,

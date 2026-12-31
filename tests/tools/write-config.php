@@ -60,6 +60,9 @@ define( 'DISABLE_WP_CRON', true );
 define( 'WP_HTTP_BLOCK_EXTERNAL', true );
 define( 'WP_ACCESSIBLE_HOSTS', '127.0.0.1,localhost' );
 
+// WordPress offers application passwords without HTTPS only on local sites.
+define( 'WP_ENVIRONMENT_TYPE', 'local' );
+
 // For the rig's mu-plugins (tests/templates/): they do nothing unless XRV_E2E_RIG is defined.
 define( 'XRV_E2E_RIG', true );
 define( 'XRV_E2E_BUILD_DIR', {$e( E2E_BUILD )} );

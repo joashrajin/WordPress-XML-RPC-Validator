@@ -4,7 +4,7 @@ if ( ! defined( 'XRV_E2E_RIG' ) ) {
 }
 /**
  * Plugin Name: E2E rig - scenarios
- * Description: Makes the target behave like sites that block or break XML-RPC. A suite writes the scenario's name to <build>/scenario. Test rig only.
+ * Description: Makes the target behave like sites that block or break XML-RPC or the REST API. A suite writes the scenario's name to <build>/scenario. Test rig only.
  */
 $e2e_scenario = is_file( XRV_E2E_BUILD_DIR . '/scenario' ) ? trim( (string) file_get_contents( XRV_E2E_BUILD_DIR . '/scenario' ) ) : '';
 if ( ! isset( $_SERVER['REQUEST_URI'], $_SERVER['REQUEST_METHOD'] ) ) {
@@ -67,6 +67,123 @@ if ( isset( $e2e_blocks[ $e2e_scenario ] ) ) {
 	if ( $e2e_endpoint ) {
 		call_user_func_array( $e2e_answer, $e2e_blocks[ $e2e_scenario ] );
 	}
+}
+
+// Sites where XML-RPC works, but the apps may not be able to sign in: what the REST API answers.
+$e2e_api     = 0 === strpos( $_SERVER['REQUEST_URI'], '/wp-json' );
+$e2e_json    = 'Content-Type: application/json; charset=UTF-8';
+$e2e_ways    = static function ( $ways ) {
+	$url = 'http://' . $_SERVER['HTTP_HOST'];
+	return json_encode( array( 'name' => 'E2E', 'description' => '', 'url' => $url, 'home' => $url, 'namespaces' => array( 'wp/v2' ), 'authentication' => $ways, 'routes' => array( '/' => array( 'namespace' => '' ) ) ) );
+};
+$e2e_offered = $e2e_ways( array( 'application-passwords' => array( 'endpoints' => array( 'authorization' => 'http://' . $_SERVER['HTTP_HOST'] . '/wp-admin/authorize-application.php' ) ) ) );
+$e2e_rest    = array( // status, headers, body
+	'app-private'     => array( 403, array( $e2e_json ), '{"code":"private_site","message":"This site is private."}' ),
+	'app-members'     => array( 401, array( $e2e_json ), '{"code":"rest_cannot_access","message":"Only signed-in <b>members</b>."}' ),
+	'app-error'       => array( 404, array( $e2e_json ), '{"code":"rest_disabled","message":"The REST API is off."}' ),
+	'app-own-code'    => array( 503, array( $e2e_json ), '{"code":"time_budget_exceeded","message":"Our own text."}' ),
+	'app-blocked'     => array( 403, array(), 'Forbidden' ),
+	'app-cloudflare'  => array( 403, array_merge( $e2e_cf, array( 'cf-mitigated: challenge' ) ), '<title>Just a moment...</title>' ),
+	'app-cf-proxy'    => array( 403, $e2e_cf, 'Forbidden' ),
+	'app-limited'     => array( 429, array(), 'Too Many Requests' ),
+	'app-crash'       => array( 500, array(), 'Internal Server Error' ),
+	'app-password'    => array( 401, array( 'WWW-Authenticate: Basic realm="Staging"' ), 'Unauthorized' ),
+	'app-page'        => array( 200, array(), '<html><body>Welcome.</body></html>' ),
+	'app-not-found'   => array( 404, array(), 'Not Found' ),
+	'app-loop'        => array( 301, array( 'Location: /wp-json/' ) ),
+	'app-text'        => array( 200, array(), 'Warning: something in plugin.php ' . $e2e_offered ),
+	'app-bom'         => array( 200, array( $e2e_json ), "\xEF\xBB\xBF" . $e2e_offered ),
+	'app-wpcom'       => array( 200, array( $e2e_json ), $e2e_ways( array( 'oauth2' => array( 'authorize' => 'https://public-api.wordpress.com/oauth2/authorize', 'token' => 'https://public-api.wordpress.com/oauth2/token' ) ) ) ),
+	'app-other-oauth' => array( 200, array( $e2e_json ), $e2e_ways( array( 'oauth2' => array( 'authorize' => 'https://wordpress.com.example.com/authorize', 'token' => 'https://example.com/token' ) ) ) ),
+	'app-script'      => array( 200, array( $e2e_json ), $e2e_ways( array( 'application-passwords' => array( 'endpoints' => array( 'authorization' => 'javascript://example.com/%0Aalert(1)' ) ) ) ) ),
+	'app-markup'      => array( 200, array( $e2e_json ), $e2e_ways( array( 'application-passwords' => array( 'endpoints' => array( 'authorization' => 'http://example.com/<img src=x onerror=alert(1)>' ) ) ) ) ),
+	'app-odd-types'   => array( 200, array( $e2e_json ), $e2e_ways( array( 'application-passwords' => 'yes', 'oauth2' => array( 1 ) ) ) ),
+	'app-incomplete'  => array( 200, array( $e2e_json ), '{"name":"E2E","url":"http://example.com","home":[],"namespaces":{"1":"wp/v2"},"routes":[],"authentication":[]}' ),
+	'app-brackets'    => array( 200, array( $e2e_json ), '["namespaces",' . str_repeat( '[1],', 'app-brackets' === $e2e_scenario ? 400000 : 0 ) . '1]' ),
+	'app-text-after'  => array( 200, array( $e2e_json ), $e2e_offered . '<!-- Cached by some plugin -->' ),
+	'app-home-403'    => array( 404, array(), 'Not Found' ),
+	'app-plain-page'  => array( 404, array(), 'Not Found' ),
+	'app-hidden'      => array( 404, array(), 'Not Found' ),
+	'app-no-link-403' => array( 403, array(), 'Forbidden' ),
+);
+if ( 0 === strpos( $e2e_scenario, 'app-' ) ) {
+	if ( $e2e_api && isset( $e2e_rest[ $e2e_scenario ] ) ) {
+		call_user_func_array( $e2e_answer, $e2e_rest[ $e2e_scenario ] );
+	}
+	if ( $e2e_api && 'app-echo' === $e2e_scenario ) { // sends the visitor's HTTP password back
+		$e2e_basic = isset( $_SERVER['HTTP_AUTHORIZATION'] ) ? substr( $_SERVER['HTTP_AUTHORIZATION'], 6 ) : '';
+		$e2e_pass  = (string) substr( (string) strstr( (string) base64_decode( $e2e_basic ), ':' ), 1 );
+		$e2e_answer( 403, array( $e2e_json ), json_encode( array( 'code' => 'no ' . $e2e_pass, 'message' => "Got $e2e_pass and $e2e_basic" ) ) );
+	}
+	if ( $e2e_api && 'app-echo-text' === $e2e_scenario ) {
+		$e2e_basic = isset( $_SERVER['HTTP_AUTHORIZATION'] ) ? substr( $_SERVER['HTTP_AUTHORIZATION'], 6 ) : '';
+		$e2e_answer( 200, array(), str_pad( 'Notice: ', 588, '.' ) . substr( (string) strstr( (string) base64_decode( $e2e_basic ), ':' ), 1 ) . $e2e_offered );
+	}
+	if ( $e2e_api && 'app-echo-json' === $e2e_scenario ) { // as a plugin that prints what it received
+		$e2e_basic = isset( $_SERVER['HTTP_AUTHORIZATION'] ) ? $_SERVER['HTTP_AUTHORIZATION'] : '';
+		$e2e_pass  = (string) substr( (string) strstr( (string) base64_decode( substr( $e2e_basic, 6 ) ), ':' ), 1 );
+		$e2e_answer( 200, array(), '<script>var debug = ' . json_encode( array( 'pass' => $e2e_pass, 'slashed' => addslashes( $e2e_pass ), 'auth' => $e2e_basic ) ) . ';</script>' . $e2e_offered );
+	}
+	if ( $e2e_api && 'app-large' === $e2e_scenario ) { // more bytes than the validator reads, unless it asks for a part
+		$e2e_answer( 200, array( $e2e_json ), isset( $_GET['_fields'] ) ? preg_replace( '/,"routes".*/', '}', $e2e_offered ) : str_replace( '"namespace":""', '"namespace":"' . str_repeat( 'E', 2100000 ) . '"', $e2e_offered ) );
+	}
+	if ( $e2e_api && 'app-wp-password' === $e2e_scenario && isset( $_SERVER['HTTP_AUTHORIZATION'] ) ) { // as WordPress does when somebody uses application passwords
+		$e2e_answer( 401, array( $e2e_json ), '{"code":"invalid_username","message":"Unknown username."}' );
+	}
+	if ( 'GET' === $_SERVER['REQUEST_METHOD'] ) {
+		if ( 'app-captcha' === $e2e_scenario ) { // SiteGround lets XML-RPC through
+			$e2e_answer( 202, array( 'SG-Captcha: challenge' ), '<html><head><meta http-equiv="refresh" content="0;/.well-known/sgcaptcha/"></head></html>' );
+		}
+		if ( 'app-home-403' === $e2e_scenario ) {
+			$e2e_answer( 403, array(), 'Forbidden' );
+		}
+		if ( 'app-plain-page' === $e2e_scenario ) { // a start page that WordPress did not make
+			$e2e_answer( 200, array(), '<html><body>Welcome.</body></html>' );
+		}
+	}
+	if ( 'app-old-link' === $e2e_scenario && 0 === strpos( $_SERVER['REQUEST_URI'], '/old/' ) ) {
+		$e2e_answer( 404, array(), 'Not Found' );
+	}
+	$e2e_links = array( // what the page says instead of the usual link: header, element
+		'app-html-link'    => array( '', '/wp-json/' ),
+		'app-relative'     => array( '<style.css>; rel=preload; as=style, <wp-json/>; title="a, b"; rel="alternate https://api.w.org/"', '' ),
+		'app-old-link'     => array( '</old/wp-json/>; rel="https://api.w.org/"', '' ),
+		'app-private-link' => array( '<http://10.0.0.1/wp-json/>; rel="https://api.w.org/"', '' ),
+		'app-other-rel'    => array( '<http://10.0.0.1/>; rel="https://api.w.org/evil"', '' ),
+		'app-no-link'      => array( '', '' ),
+		'app-hidden'       => array( '', '' ),
+		'app-no-link-403'  => array( '', '' ),
+	);
+	if ( isset( $e2e_links[ $e2e_scenario ] ) ) {
+		add_action(
+			'init',
+			static function () use ( $e2e_links, $e2e_scenario ) {
+				remove_action( 'template_redirect', 'rest_output_link_header', 11 );
+				remove_action( 'wp_head', 'rest_output_link_wp_head', 10 );
+				list( $header, $element ) = $e2e_links[ $e2e_scenario ];
+				if ( '' !== $header ) {
+					header( 'Link: ' . $header );
+				}
+				if ( '' !== $element ) {
+					add_action(
+						'wp_head',
+						static function () use ( $element ) {
+							echo '<link rel="https://api.w.org/" href="' . $element . '" />';
+						}
+					);
+				}
+			}
+		);
+	}
+	if ( 'app-off' === $e2e_scenario ) { // as a security plugin does it
+		add_filter( 'wp_is_application_passwords_available', '__return_false' );
+	}
+}
+if ( 'imunify-all' === $e2e_scenario ) {
+	$e2e_answer( 200, array( 'Server: imunify360-webshield/1.21' ), '<title>One moment, please...</title>' );
+}
+if ( 'not-wordpress' === $e2e_scenario ) {
+	$e2e_answer( '/' === $_SERVER['REQUEST_URI'] ? 200 : 404, array(), '<html><body>A shop. It is not made with wp-content.</body></html>' );
 }
 
 $e2e_faults = array( // XML-RPC errors: HTTP status, code, message

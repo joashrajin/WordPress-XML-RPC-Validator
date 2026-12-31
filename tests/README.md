@@ -37,11 +37,11 @@ example to get a newer "latest" WordPress.
 - `suites/happy_path.php` (12 checks): what a visitor does. Opens the page, enters
   the target's address, signs in, and runs all nine deep tests exactly as the
   page's JavaScript would.
-- `suites/results_tests.php` (94 checks): what the visitor is told. The target plays
-  sites that block or break XML-RPC (firewalls, redirects, maintenance mode, text
-  before the reply and so on), and each must get the right explanation. Also the
-  report, connections that fail, and passwords that a site sends back.
-- `suites/security_tests.php` (74 checks): no effect on the rest of the host site,
+- `suites/results_tests.php` (193 checks): what the visitor is told. The target plays
+  sites that block or break XML-RPC or the REST API (firewalls, redirects, maintenance
+  mode, text before the reply and so on), and each must get the right explanation. Also
+  the report, connections that fail, and passwords that a site sends back.
+- `suites/security_tests.php` (86 checks): no effect on the rest of the host site,
   request loops, server-side request forgery, DTDs and hidden encodings, size and
   time limits, output escaping, forged requests, failed logins on the target,
   passwords in logs, rate limits, and clean-up on deactivation.
@@ -90,9 +90,13 @@ rig's own `wp-config.php`.
 
 ### Simulating a broken target site
 
-A mu-plugin that makes the target block or break XML-RPC goes in
+A mu-plugin that makes the target block or break XML-RPC or the REST API goes in
 `templates/target/`. A suite selects the scenario by writing its name to
 `E2E_BUILD . '/scenario'`; the mu-plugin reads that file from
 `XRV_E2E_BUILD_DIR . '/scenario'` on each request. `run.sh` deletes the file
 before every suite, so the target normally behaves. The scenarios are in
 `templates/target/e2e-scenarios.php`; `suites/results_tests.php` uses them.
+
+The target has no HTTPS, and WordPress then offers application passwords only because
+`write-config.php` marks the rig's sites as local. For sites that need HTTPS,
+`results_tests.php` uses a `Blog_Validator` with made-up replies (`E2E_Client`).
